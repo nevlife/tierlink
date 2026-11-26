@@ -1,0 +1,15 @@
+# The server's settings in one file: copy to server.yaml next to docker-compose.yml and run
+# sudo ./up.sh, which writes .env and fleetd.yaml from it and starts zenohd and fleetd.
+ports:
+  # Vehicles and operators: reliable data over TCP, video and motion over UDP.
+  tcp: 7447
+  udp: 7447
+  # fleetd's own link to the router, on 127.0.0.1 only.
+  local: 7448
+# MCAP files, one folder per vehicle.
+data_dir: ./data
+# Kept in memory for <prefix>/history queries; everything is also in the hourly MCAP files.
+history_seconds: 600
+vehicles:
+  - { id: r01, prefix: scv/r01, model: hunter }
+  - { id: r02, prefix: scv/r02, model: scout_mini }

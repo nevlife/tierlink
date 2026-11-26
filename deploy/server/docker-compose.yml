@@ -1,5 +1,5 @@
 # The server: the Zenoh router that vehicles and operators connect to, and fleetd behind it.
-# Ports and paths come from .env (see env.example); docker compose up -d --build
+# Ports and paths come from .env, which up.sh writes from server.yaml; sudo ./up.sh
 services:
   zenohd:
     image: eclipse/zenoh:1.10.1

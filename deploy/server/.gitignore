@@ -1,3 +1,4 @@
 .env
 fleetd.yaml
+server.yaml
 data/
