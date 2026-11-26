@@ -45,9 +45,9 @@ struct Params
   EdgeParams edge;
 };
 
-// Throws YAML::Exception on a missing or malformed value, and std::invalid_argument on values
-// that contradict each other.
-Params load_params(const std::string & path);
+// Each file is read over the ones before, a map key by key, so a vehicle's file holds only what
+// differs. Throws YAML::Exception on a missing file or value, std::invalid_argument on a conflict.
+Params load_params(const std::vector<std::string> & paths);
 
 std::unique_ptr<LinkEstimator> make_estimator(const EdgeParams & edge);
 

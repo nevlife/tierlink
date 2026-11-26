@@ -209,6 +209,6 @@ int main(int argc, char ** argv)
       argv[0]);
     return 2;
   }
-  const tierlink::Params p = tierlink::load_params(a.params);
+  const tierlink::Params p = tierlink::load_params({a.params});
   return a.role == "recv" ? recv(a, p) : send(a, p);
 }

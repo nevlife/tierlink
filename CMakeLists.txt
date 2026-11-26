@@ -43,7 +43,7 @@ target_link_libraries(tierlink_teleop ${PROJECT_NAME})
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 install(TARGETS tierlink_server tierlink_edge tierlink_bench tierlink_teleop DESTINATION lib/${PROJECT_NAME})
-install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -52,10 +52,12 @@ install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  foreach(name rate_controller delay_tracker trendline link_manager outbox scheduler wire zenoh_link control teleop_messages)
+  foreach(name rate_controller delay_tracker trendline link_manager outbox scheduler wire zenoh_link control teleop_messages params)
     ament_add_gtest(test_${name} test/test_${name}.cpp)
     target_link_libraries(test_${name} ${PROJECT_NAME})
   endforeach()
+  target_compile_definitions(test_params PRIVATE TIERLINK_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+  target_link_libraries(test_params yaml-cpp::yaml-cpp)
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)

@@ -1,0 +1,7 @@
+# A vehicle's own values over config/params.yaml: copy to ~/.config/tierlink/edge.yaml on the
+# vehicle. Only what differs from params.yaml goes here; the server's endpoints always do.
+edge:
+  prefix: "scv/r01"
+  # The server's router: reliable data over TCP, best-effort frames over UDP (its TCP_PORT and
+  # UDP_PORT). Without UDP (blocked on some networks) keep only the TCP endpoint.
+  connect: ["tcp/<server>:<tcp port>?rel=1", "udp/<server>:<udp port>?rel=0"]

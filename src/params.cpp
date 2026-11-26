@@ -77,11 +77,27 @@ EdgeParams edge_params(const YAML::Node & e)
   return p;
 }
 
+YAML::Node merged(const YAML::Node & base, const YAML::Node & over)
+{
+  if (!base.IsMap() || !over.IsMap()) {
+    return YAML::Clone(over);
+  }
+  YAML::Node out = YAML::Clone(base);
+  for (const auto & kv : over) {
+    const auto key = kv.first.as<std::string>();
+    out[key] = out[key] ? merged(out[key], kv.second) : YAML::Clone(kv.second);
+  }
+  return out;
+}
+
 }  // namespace
 
-Params load_params(const std::string & path)
+Params load_params(const std::vector<std::string> & paths)
 {
-  const YAML::Node root = YAML::LoadFile(path);
+  YAML::Node root;
+  for (const auto & path : paths) {
+    root = root.IsNull() ? YAML::LoadFile(path) : merged(root, YAML::LoadFile(path));
+  }
   const YAML::Node l = root["link"];
   Params p;
   p.link = LinkParams{

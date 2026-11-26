@@ -16,8 +16,9 @@
 // reports into one link rate and a budget per tier. With a TCP and a UDP endpoint (?rel=1 and
 // ?rel=0), reliable traffic takes TCP and best-effort frames take UDP.
 //
-// tierlink_edge --params <file.yaml> [--prefix p] [--listen e]... [--connect e]... [--estimator x]
-// The flags replace the file's edge.prefix, edge.listen, edge.connect and edge.estimator.
+// tierlink_edge --params <file.yaml>... [--prefix p] [--listen e]... [--connect e]... [--estimator x]
+// Each --params file is read over the ones before (load_params). The flags replace the files'
+// edge.prefix, edge.listen, edge.connect and edge.estimator.
 
 namespace
 {
@@ -28,7 +29,7 @@ volatile std::sig_atomic_t g_stop = 0;
 
 int main(int argc, char ** argv)
 {
-  std::string path;
+  std::vector<std::string> paths;
   std::vector<std::string> listen;
   std::vector<std::string> connect;
   std::string prefix;
@@ -36,7 +37,7 @@ int main(int argc, char ** argv)
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string flag = argv[i];
     if (flag == "--params") {
-      path = argv[i + 1];
+      paths.emplace_back(argv[i + 1]);
     } else if (flag == "--prefix") {
       prefix = argv[i + 1];
     } else if (flag == "--listen") {
@@ -47,15 +48,15 @@ int main(int argc, char ** argv)
       estimator = argv[i + 1];
     }
   }
-  if (path.empty()) {
+  if (paths.empty()) {
     std::fprintf(
       stderr,
-      "usage: %s --params <file.yaml> [--prefix p] [--listen e]... [--connect e]... "
+      "usage: %s --params <file.yaml>... [--prefix p] [--listen e]... [--connect e]... "
       "[--estimator aimd|gcc]\n",
       argv[0]);
     return 2;
   }
-  tierlink::Params params = tierlink::load_params(path);
+  tierlink::Params params = tierlink::load_params(paths);
   auto & edge = params.edge;
   edge.prefix = prefix.empty() ? edge.prefix : prefix;
   edge.listen = listen.empty() ? edge.listen : listen;
