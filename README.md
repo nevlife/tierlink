@@ -89,14 +89,20 @@ shrinks once the queue delay passes a target, so the TCP link's send buffer and 
 queue stay short. `Budgeted` keeps that window while it follows the budget's rate.
 
 `tierlink_edge` runs on the vehicle: the Zenoh router that the vehicle's processes connect to on
-the host, holding the links to the server, and the link manager. Its values are in the
-`link` and `edge` sections of [config/params.yaml](config/params.yaml); the flags replace the
-file's endpoints, prefix and estimator.
+the host, holding the links to the server, and the link manager. Its defaults are in the `link`
+and `edge` sections of [config/params.yaml](config/params.yaml). Each vehicle keeps what it
+changes, at least the server's endpoints, in `~/.config/tierlink/edge.yaml`, so no server address
+goes into a repository; [config/edge.example.yaml](config/edge.example.yaml) shows its form.
 
 ```bash
-tierlink_edge --params config/params.yaml --prefix scv/r01 --listen tcp/127.0.0.1:7447 \
-  --connect "tcp/<server>:<port>?rel=1" --connect "udp/<server>:<port>?rel=0" [--estimator aimd|gcc]
+mkdir -p ~/.config/tierlink
+cp config/edge.example.yaml ~/.config/tierlink/edge.yaml   # once; write the server's endpoints
+ros2 launch tierlink edge.launch.py [prefix:=scv/r02] [estimator:=gcc]
 ```
+
+The launch runs `tierlink_edge --params <package>/config/params.yaml --params
+~/.config/tierlink/edge.yaml`; each `--params` file is read over the ones before, a map key by key.
+The flags `--prefix`, `--listen`, `--connect` and `--estimator` replace the files' values.
 
 ## Server
 
@@ -111,14 +117,19 @@ tierlink_server --listen tcp/0.0.0.0:7447 --prefix scv/r01 --dump front_cam=/tmp
 
 `server/` holds `fleetd`, the server's receiver of the monitor tier: it acks, stores each vehicle's
 streams as hourly MCAP files, answers `<prefix>/history/<stream>` and `fleet/vehicles`, and runs
-behind a Zenoh router. `deploy/server/` starts both with docker compose. The design of the server,
+behind a Zenoh router. `deploy/server/` starts both with docker compose: its settings (ports,
+vehicles, history) are in one `server.yaml`, copied from `server.example.yaml`, and `sudo ./up.sh`
+writes `.env` and `fleetd.yaml` from it and starts or updates the containers. The design of the server,
 the vehicle side and the operator, with the TCP and UDP measurements behind it, is in
 [docs/design.md](docs/design.md).
 
 ## Operator
 
-`operator/` is a desktop operator in Rust (`cargo run --release -- --connect
-tcp/<server>:7447 --prefix scv/r01 --robot r01`). It shows every camera of the teleop tier
+`operator/` is a desktop operator in Rust (`cargo run --release`, no arguments). It opens on a
+connect screen: the server's address and ports, the vehicle's prefix and robot id, and whether to
+ack the monitor tier (only for a server without fleetd). Connect saves them in
+`~/.config/tierlink/operator.yaml` and the next start fills the screen from there; `Disconnect`
+goes back to it. It shows every camera of the teleop tier
 (`<prefix>/teleop/data/*`, one decoder each), one large and the others in a strip below; clicking
 one makes it the large view. It sends the drive input (hold Space with W/S/A/D, or RB with the
 sticks), arm, stop, e-stop, e-stop reset and the mux mode (a `cmd_mode` command to the vehicle's

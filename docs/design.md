@@ -83,12 +83,12 @@ tether_bad의 TCP 손실은 망에서 사라진 것이 아니다. 송신 대기�
 
 ```bash
 cd deploy/server
-cp env.example .env              # 공개 포트(TCP, UDP), fleetd용 로컬 포트, 경로
-cp fleetd.example.yaml fleetd.yaml   # 차량 목록
-docker compose up -d --build
+cp server.example.yaml server.yaml   # 공개 포트(TCP, UDP), fleetd용 로컬 포트, 저장 경로, 차량 목록
+sudo ./up.sh                         # server.yaml에서 .env와 fleetd.yaml을 만들고 compose를 올린다
 ```
 
-- `.env`, `fleetd.yaml`, `data/`는 서버에만 둔다(`.gitignore`). 서버 주소와 포트는 저장소에 넣지 않는다.
+- 서버 설정은 `server.yaml` 하나에 둔다. `.env`와 `fleetd.yaml`은 `up.sh`가 만들므로 직접 고치지 않는다.
+- `server.yaml`, `.env`, `fleetd.yaml`, `data/`는 서버에만 둔다(`.gitignore`). 서버 주소와 포트는 저장소에 넣지 않는다. 차량 쪽 서버 주소도 같은 이유로 차량의 `~/.config/tierlink/edge.yaml`에 두고, 관제는 `~/.config/tierlink/operator.yaml`에 둔다.
 - zenohd는 공개 TCP와 UDP 포트 외에 `127.0.0.1`의 포트를 하나 더 연다. fleetd는 이 포트로 붙는다.
 - zenohd 설정(`zenohd.json5`)의 값은 다음과 같다. `max_links` 4는 차량 router가 TCP와 UDP를 함께 열 수 있게 하는 값이다. lease 1000 ms와 keep_alive 4는 tierlink의 `make_config`와 같다. 묶음 크기는 1400 B다.
 
@@ -263,15 +263,15 @@ SCV의 `e2e/run.sh`가 서버(zenohd, fleetd), 차량, 관제를 내부 docker �
 
 ## 7. 남은 일
 
-| 항목                                                | 상태                                                                           |
-| --------------------------------------------------- | ------------------------------------------------------------------------------ |
-| 차량 router와 링크 관리자(`tierlink_edge`)          | 만들었다. 실제 차량과 끊기는 망에서는 아직 돌려 보지 않았다                    |
-| 영상(`Frame` 스트림)과 이동 명령의 best effort 표시 | 만들었다                                                                       |
-| UDP 프레임 손실 대책(5.4)                           | XOR FEC를 만들었다. 2% 손실에서 잃은 프레임이 88개에서 1~6개로 줄었다          |
-| 전송 방식별 혼잡제어(5.3)                           | GCC와 LEDBAT를 만들었다. 기본값은 AIMD다. GCC는 지연이 두 배라 조정이 필요하다 |
-| 관제 프로그램의 router 모드                         | 만들었다                                                                       |
-| 관제 프로그램의 차량 목록, 기록 조회 화면           | 만들었다. e2e(5.6)에서 실제 fleetd와 붙여 확인했다. 화면은 띄워 보지 않았다    |
-| PCD 전송(거리 표 2 cm, 반사 세기 4비트, zstd)       | 만들었다(5.5). 실제 라이다로는 아직 돌려 보지 않았다                           |
-| 파라미터 파일(`config/params.yaml`)                 | `tierlink_edge`가 읽는다. 차량 노드, 서버, 관제는 아직 각자 값을 가진다        |
-| 인증서와 접근 제어                                  | 기능을 다 만든 뒤에 한다                                                       |
-| 스카웃 미니 드라이버                                | 나중에 한다                                                                    |
+| 항목                                                | 상태                                                                                                                                                                   |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 차량 router와 링크 관리자(`tierlink_edge`)          | 만들었다. 실제 차량과 끊기는 망에서는 아직 돌려 보지 않았다                                                                                                            |
+| 영상(`Frame` 스트림)과 이동 명령의 best effort 표시 | 만들었다                                                                                                                                                               |
+| UDP 프레임 손실 대책(5.4)                           | XOR FEC를 만들었다. 2% 손실에서 잃은 프레임이 88개에서 1~6개로 줄었다                                                                                                  |
+| 전송 방식별 혼잡제어(5.3)                           | GCC와 LEDBAT를 만들었다. 기본값은 AIMD다. GCC는 지연이 두 배라 조정이 필요하다                                                                                         |
+| 관제 프로그램의 router 모드                         | 만들었다                                                                                                                                                               |
+| 관제 프로그램의 차량 목록, 기록 조회 화면           | 만들었다. e2e(5.6)에서 실제 fleetd와 붙여 확인했다. 화면은 띄워 보지 않았다                                                                                            |
+| PCD 전송(거리 표 2 cm, 반사 세기 4비트, zstd)       | 만들었다(5.5). 실제 라이다로는 아직 돌려 보지 않았다                                                                                                                   |
+| 파라미터 파일(`config/params.yaml`)                 | `tierlink_edge`가 읽고, 차량의 `~/.config/tierlink/edge.yaml`이 그 위에 덮는다. 서버는 `server.yaml`, 관제는 `operator.yaml`을 쓴다. 차량 노드는 아직 각자 값을 가진다 |
+| 인증서와 접근 제어                                  | 기능을 다 만든 뒤에 한다                                                                                                                                               |
+| 스카웃 미니 드라이버                                | 나중에 한다                                                                                                                                                            |

@@ -2,16 +2,19 @@
 //! vehicle's state, the drive input and the commands, fleetd's vehicle list to pick the vehicle,
 //! and its recent history.
 //!
-//! teleop_operator_gui [--connect tcp/<server>:<port>?rel=1,udp/<server>:<port>?rel=0] [--prefix scv/r01]
-//!     [--robot r01] [--ack-monitor]
+//! teleop_operator_gui
 //!
-//! The server's fleetd acks the monitor tier; --ack-monitor is for a link without fleetd.
+//! It opens on a connect screen (server, ports, vehicle), filled from the last run
+//! (settings.rs). The server's fleetd acks the monitor tier; "ack monitor" is for a server
+//! without fleetd.
 
 mod input;
 mod link;
+mod settings;
 mod video;
 mod wire;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,28 +25,6 @@ const MOTION_PERIOD: Duration = Duration::from_millis(20);
 const INPUT_STALE: Duration = Duration::from_millis(100);
 // std_msgs/msg/Empty in CDR, for the vehicle's registered stop command.
 const EMPTY_CDR: [u8; 5] = [0, 1, 0, 0, 0];
-
-struct Args {
-    connect: Vec<String>,
-    prefix: String,
-    robot: String,
-    ack_monitor: bool,
-}
-
-fn args() -> Args {
-    let mut a = Args { connect: vec!["tcp/127.0.0.1:7447".into()], prefix: "scv/r01".into(), robot: "r01".into(), ack_monitor: false };
-    let mut it = std::env::args().skip(1);
-    while let Some(k) = it.next() {
-        match k.as_str() {
-            "--connect" => a.connect = it.next().unwrap_or_default().split(',').map(String::from).collect(),
-            "--prefix" => a.prefix = it.next().unwrap_or_default(),
-            "--robot" => a.robot = it.next().unwrap_or_default(),
-            "--ack-monitor" => a.ack_monitor = true,
-            other => eprintln!("unknown argument {other}"),
-        }
-    }
-    a
-}
 
 /// One camera's rates over the last second.
 #[derive(Default)]
@@ -79,8 +60,11 @@ struct App {
     link: Arc<link::Link>,
     // The link the motion and ping threads use; replaced when another vehicle is picked.
     current: Shared<Arc<link::Link>>,
-    connect: Vec<String>,
-    ack_monitor: bool,
+    settings: settings::Settings,
+    // Ends the motion, ping and vehicle-list threads of this connection.
+    stop: Arc<AtomicBool>,
+    // Set by the Disconnect button; the window goes back to the connect screen.
+    disconnect: bool,
     vehicles: Shared<Result<Vec<link::Vehicle>, String>>,
     history: History,
     input: input::Input,
@@ -299,8 +283,13 @@ impl App {
             self.link.status.lock().unwrap().note = "stop before picking another vehicle".into();
             return;
         }
-        match link::Link::open(&self.connect, &v.prefix, &v.id, self.ack_monitor) {
+        match link::Link::open(&self.settings.endpoints(), &v.prefix, &v.id, self.settings.ack_monitor) {
             Ok(l) => {
+                self.settings.prefix = v.prefix.clone();
+                self.settings.robot = v.id.clone();
+                if let Err(e) = self.settings.save() {
+                    l.status.lock().unwrap().note = format!("settings not saved: {e}");
+                }
                 let l = Arc::new(l);
                 *self.current.lock().unwrap() = l.clone();
                 self.link = l;
@@ -626,6 +615,11 @@ impl eframe::App for App {
                 if ui.button("History").clicked() {
                     self.history.open = !self.history.open;
                 }
+                ui.separator();
+                ui.label(format!("{} {}", self.settings.server, self.link.prefix()));
+                if ui.button("Disconnect").clicked() {
+                    self.disconnect = true;
+                }
             });
             ui.add_space(4.0);
         });
@@ -784,60 +778,157 @@ impl eframe::App for App {
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let a = args();
-    let link = Arc::new(link::Link::open(&a.connect, &a.prefix, &a.robot, a.ack_monitor)?);
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Opens the link and starts the threads that send motion, time the hop and list the vehicles.
+fn start(settings: settings::Settings) -> anyhow::Result<App> {
+    let link = Arc::new(link::Link::open(&settings.endpoints(), &settings.prefix, &settings.robot, settings.ack_monitor)?);
     let current = Arc::new(Mutex::new(link.clone()));
     let shared = Arc::new(Mutex::new((input::Drive::default(), Instant::now())));
-    let (c, sh) = (current.clone(), shared.clone());
-    std::thread::spawn(move || loop {
-        std::thread::sleep(MOTION_PERIOD);
-        let l = c.lock().unwrap().clone();
-        let (armed, seeing) = {
-            let st = l.status.lock().unwrap();
-            (armed(&st), video_fresh(&st))
-        };
-        if armed {
-            let (d, at) = *sh.lock().unwrap();
-            let fresh = at.elapsed() < INPUT_STALE;
-            l.motion(d.linear_mps, d.angular_rps, d.deadman && fresh && seeing);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (c, sh, halt) = (current.clone(), shared.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !halt.load(Ordering::Relaxed) {
+            std::thread::sleep(MOTION_PERIOD);
+            let l = c.lock().unwrap().clone();
+            let (armed, seeing) = {
+                let st = l.status.lock().unwrap();
+                (armed(&st), video_fresh(&st))
+            };
+            if armed {
+                let (d, at) = *sh.lock().unwrap();
+                let fresh = at.elapsed() < INPUT_STALE;
+                l.motion(d.linear_mps, d.angular_rps, d.deadman && fresh && seeing);
+            }
         }
     });
-    let c = current.clone();
-    std::thread::spawn(move || loop {
-        let next = Instant::now() + Duration::from_secs(1);
-        let l = c.lock().unwrap().clone();
-        l.ping_server();
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    let (c, halt) = (current.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !halt.load(Ordering::Relaxed) {
+            let next = Instant::now() + Duration::from_secs(1);
+            let l = c.lock().unwrap().clone();
+            l.ping_server();
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
     });
     let vehicles: Shared<Result<Vec<link::Vehicle>, String>> = Arc::new(Mutex::new(Err("asking fleetd".into())));
-    let (c, v) = (current.clone(), vehicles.clone());
-    std::thread::spawn(move || loop {
-        let next = Instant::now() + Duration::from_secs(2);
-        let l = c.lock().unwrap().clone();
-        *v.lock().unwrap() = l.vehicles().map_err(|e| format!("vehicle list: {e}"));
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    let (c, v, halt) = (current.clone(), vehicles.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !halt.load(Ordering::Relaxed) {
+            let next = Instant::now() + Duration::from_secs(2);
+            let l = c.lock().unwrap().clone();
+            *v.lock().unwrap() = l.vehicles().map_err(|e| format!("vehicle list: {e}"));
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
     });
-    let app = App {
+    Ok(App {
         link,
         current,
-        connect: a.connect.clone(),
-        ack_monitor: a.ack_monitor,
+        settings,
+        stop,
+        disconnect: false,
         vehicles,
         history: History { open: false, stream: String::new(), seconds: 60, result: Arc::new(Mutex::new(None)) },
         input: input::Input::new(),
         drive: input::Drive::default(),
         textures: Default::default(),
         last_poll: Instant::now(),
-        shared: shared.clone(),
+        shared,
         rates: Rates { at: Instant::now(), cameras: Default::default(), streams: Vec::new(), server: false, stream_hz: Default::default() },
-    };
+    })
+}
+
+enum Screen {
+    Connect { settings: settings::Settings, error: String },
+    Main(Box<App>),
+}
+
+struct Operator {
+    screen: Screen,
+}
+
+impl Operator {
+    fn connect_form(ctx: &egui::Context, settings: &mut settings::Settings, error: &str) -> bool {
+        let mut go = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                ui.heading("Connect");
+                ui.add_space(12.0);
+            });
+            egui::Grid::new("connect").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("server");
+                ui.add(egui::TextEdit::singleline(&mut settings.server).hint_text("host name or address"));
+                ui.end_row();
+                ui.label("TCP port");
+                ui.add(egui::DragValue::new(&mut settings.tcp_port));
+                ui.end_row();
+                ui.label("UDP port");
+                ui.add(egui::DragValue::new(&mut settings.udp_port));
+                ui.end_row();
+                ui.label("vehicle prefix");
+                ui.text_edit_singleline(&mut settings.prefix);
+                ui.end_row();
+                ui.label("robot id");
+                ui.text_edit_singleline(&mut settings.robot);
+                ui.end_row();
+                ui.label("ack monitor");
+                ui.checkbox(&mut settings.ack_monitor, "only for a server without fleetd");
+                ui.end_row();
+            });
+            ui.add_space(12.0);
+            let ready = !settings.server.trim().is_empty();
+            go = ui.add_enabled(ready, egui::Button::new("Connect")).clicked()
+                || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if !error.is_empty() {
+                ui.colored_label(BAD, error);
+            }
+            ui.label(format!("saved in {}", settings::Settings::path().display()));
+        });
+        go
+    }
+}
+
+impl eframe::App for Operator {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        match &mut self.screen {
+            Screen::Connect { settings, error } => {
+                if Self::connect_form(ctx, settings, error) {
+                    settings.server = settings.server.trim().to_string();
+                    let saved = settings.save();
+                    match start(settings.clone()) {
+                        Ok(app) => {
+                            if let Err(e) = saved {
+                                app.link.status.lock().unwrap().note = format!("settings not saved: {e}");
+                            }
+                            self.screen = Screen::Main(Box::new(app));
+                        }
+                        Err(e) => *error = format!("cannot connect: {e}"),
+                    }
+                }
+            }
+            Screen::Main(app) => {
+                eframe::App::update(app.as_mut(), ctx, frame);
+                if app.disconnect {
+                    self.screen = Screen::Connect { settings: app.settings.clone(), error: String::new() };
+                }
+            }
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let operator = Operator { screen: Screen::Connect { settings: settings::Settings::load(), error: String::new() } };
     eframe::run_native(
-        &format!("teleop operator - {}", a.robot),
+        "teleop operator",
         eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 760.0]), ..Default::default() },
         Box::new(|cc| {
             style(&cc.egui_ctx);
-            Ok(Box::new(app))
+            Ok(Box::new(operator))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
