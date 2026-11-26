@@ -9,6 +9,8 @@
 //!   fleet/vehicles                         JSON list of vehicles with their live processes
 //!   <prefix>/history/<stream>?seconds=N    one reply: per stored message its receive time (Unix
 //!                                          ns, u64 LE), CDR length (u32 LE) and CDR
+//!   <prefix>/server/ping                   an empty reply, so a vehicle and an operator can each
+//!                                          time their hop to the server (any prefix)
 
 mod store;
 
@@ -211,6 +213,15 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect();
             let _ = query.reply("fleet/vehicles", serde_json::to_vec(&body).unwrap()).wait();
+        })
+        .wait()
+        .map_err(zerr)?;
+
+    // Any prefix: an operator times its hop before it picks a configured vehicle.
+    let _ping = session
+        .declare_queryable("**/server/ping")
+        .callback(|query| {
+            let _ = query.reply(query.key_expr().clone(), Vec::<u8>::new()).wait();
         })
         .wait()
         .map_err(zerr)?;

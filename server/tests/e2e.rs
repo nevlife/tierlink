@@ -1,5 +1,6 @@
 //! A router, fleetd and a fake vehicle on localhost: the vehicle's catalog and monitor data come
-//! back as acks, history replies and an MCAP file, and its token shows in fleet/vehicles.
+//! back as acks, history replies and an MCAP file, its token shows in fleet/vehicles, and server
+//! pings are answered.
 
 use std::net::TcpListener;
 use std::process::Command;
@@ -95,6 +96,12 @@ fn stores_acks_and_answers() {
     let list: serde_json::Value = serde_json::from_slice(&list.result().unwrap().payload().to_bytes()).unwrap();
     assert_eq!(list[0]["id"], "r01");
     assert_eq!(list[0]["alive"][0], "fleet_telemetry");
+
+    // Any prefix, configured or not: an operator times its hop before it picks a vehicle.
+    for key in ["t/r01/server/ping", "other/x/server/ping"] {
+        let reply = vehicle.get(key).wait().unwrap().recv().unwrap();
+        assert!(reply.result().is_ok(), "{key}");
+    }
 
     unsafe { libc::kill(fleetd.id() as i32, libc::SIGTERM) };
     assert!(fleetd.wait().unwrap().success());
