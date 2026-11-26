@@ -111,11 +111,40 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The vehicle's round trip to the server in nanoseconds (`encode_hop`).
-pub fn decode_hop(b: &[u8]) -> Option<u64> {
+/// The vehicle's side of the path (`VehicleLink`): its round trip to the server (zero without a
+/// reply), its teleop link report and the link manager's budgets.
+#[derive(Clone, Copy, Default)]
+pub struct VehicleLink {
+    pub rtt_ns: u64,
+    pub sent_bps: u64,
+    pub acked_bps: u64,
+    pub lost_bps: u64,
+    pub queue_ns: u64,
+    pub stall_ns: u64,
+    pub teleop_budget_bps: u64,
+    pub monitor_budget_bps: u64,
+}
+
+pub fn decode_hop(b: &[u8]) -> Option<VehicleLink> {
     let mut r = Reader::new(b, MESSAGE_VERSION);
-    let rtt = r.u64();
-    r.done().then_some(rtt)
+    let v = VehicleLink {
+        rtt_ns: r.u64(),
+        sent_bps: r.u64(),
+        acked_bps: r.u64(),
+        lost_bps: r.u64(),
+        queue_ns: r.u64(),
+        stall_ns: r.u64(),
+        teleop_budget_bps: r.u64(),
+        monitor_budget_bps: r.u64(),
+    };
+    r.done().then_some(v)
+}
+
+/// The velocity command the vehicle last published (`Applied`): linear m/s, angular rad/s.
+pub fn decode_applied(b: &[u8]) -> Option<(f64, f64)> {
+    let mut r = Reader::new(b, MESSAGE_VERSION);
+    let v = (f64::from_bits(r.u64()), f64::from_bits(r.u64()));
+    r.done().then_some(v)
 }
 
 pub fn decode_state(b: &[u8]) -> Option<ArmState> {
@@ -168,6 +197,17 @@ impl<'a> Cdr<'a> {
     }
     fn skip(&mut self, n: usize) -> Option<()> {
         (self.at + n <= self.b.len()).then(|| self.at += n)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.b.get(self.at)?;
+        self.at += 1;
+        Some(v)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.align(2);
+        let v = u16::from_le_bytes(self.b.get(self.at..self.at + 2)?.try_into().ok()?);
+        self.at += 2;
+        Some(v)
     }
     fn u32(&mut self) -> Option<u32> {
         self.align(4);
@@ -223,18 +263,71 @@ pub struct MuxStatus {
     pub mode: i8,
     pub source: i8,
     pub remote_allowed: bool,
+    pub nav_active: bool,
+    pub teleop_active: bool,
+    pub final_active: bool,
 }
 
 /// hunter_mux_msgs/msg/MuxStatus: mode, cmd_source, remote_status and three activity flags.
 pub fn mux_status(b: &[u8]) -> Option<MuxStatus> {
     let f = b.get(4..10)?;
-    (b[1] == 1).then(|| MuxStatus { mode: f[0] as i8, source: f[1] as i8, remote_allowed: f[2] != 0 })
+    (b[1] == 1).then(|| MuxStatus {
+        mode: f[0] as i8,
+        source: f[1] as i8,
+        remote_allowed: f[2] != 0,
+        nav_active: f[3] != 0,
+        teleop_active: f[4] != 0,
+        final_active: f[5] != 0,
+    })
 }
 
-/// is_estop of hunter_mux_msgs/msg/EStopStatus: true while the e-stop is latched.
-pub fn estop_latched(b: &[u8]) -> Option<bool> {
-    let f = b.get(4..7)?;
-    (b[1] == 1).then_some(f[0] != 0)
+#[derive(Clone, Copy)]
+pub struct EStop {
+    pub latched: bool,
+    pub bridge_flag: i8,
+    pub mux_flag: i8,
+    /// What latched it: 0 none, 1 hunter_mux, 2 bridge, 3 operator, 4 server.
+    pub cause: i8,
+}
+
+/// hunter_mux_msgs/msg/EStopStatus: is_estop, bridge_flag, mux_flag, latch_cause.
+pub fn estop_status(b: &[u8]) -> Option<EStop> {
+    let f = b.get(4..8)?;
+    (b[1] == 1).then(|| EStop { latched: f[0] != 0, bridge_flag: f[1] as i8, mux_flag: f[2] as i8, cause: f[3] as i8 })
+}
+
+/// linear.x and angular.z of geometry_msgs/msg/Twist.
+pub fn twist(b: &[u8]) -> Option<(f64, f64)> {
+    let mut c = Cdr::new(b)?;
+    let x = c.f64()?;
+    for _ in 0..4 {
+        c.f64()?;
+    }
+    Some((x, c.f64()?))
+}
+
+#[derive(Clone, Copy)]
+pub struct Base {
+    pub linear_mps: f64,
+    pub steering_rad: f64,
+    pub vehicle_state: u8,
+    pub control_mode: u8,
+    pub error_code: u16,
+    pub battery_v: f64,
+}
+
+/// The leading fields of hunter_msgs/msg/HunterStatus: what the base itself reports.
+pub fn hunter_status(b: &[u8]) -> Option<Base> {
+    let mut c = Cdr::new(b)?;
+    c.header()?;
+    Some(Base {
+        linear_mps: c.f64()?,
+        steering_rad: c.f64()?,
+        vehicle_state: c.u8()?,
+        control_mode: c.u8()?,
+        error_code: c.u16()?,
+        battery_v: c.f64()?,
+    })
 }
 
 #[cfg(test)]
@@ -265,12 +358,51 @@ mod tests {
     #[test]
     fn hop_and_mux_layouts() {
         let mut b = vec![1u8];
-        b.extend_from_slice(&42_000_000u64.to_le_bytes());
-        assert_eq!(decode_hop(&b), Some(42_000_000));
-        assert!(decode_hop(&b[..8]).is_none());
+        for v in [42_000_000u64, 1, 900_000, 3, 12_000_000, 5, 6, 30_000] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let h = decode_hop(&b).unwrap();
+        assert!(h.rtt_ns == 42_000_000 && h.acked_bps == 900_000 && h.queue_ns == 12_000_000 && h.monitor_budget_bps == 30_000);
+        assert!(decode_hop(&b[..b.len() - 1]).is_none());
         let s = mux_status(&[0, 1, 0, 0, 2, 1, 1, 0, 1, 1]).unwrap();
-        assert!(s.mode == 2 && s.source == 1 && s.remote_allowed);
-        assert_eq!(estop_latched(&[0, 1, 0, 0, 1, 0, 0]), Some(true));
-        assert!(estop_latched(&[0, 1, 0, 0, 1]).is_none());
+        assert!(s.mode == 2 && s.source == 1 && s.remote_allowed && !s.nav_active && s.teleop_active && s.final_active);
+        let e = estop_status(&[0, 1, 0, 0, 1, 0, 1, 3]).unwrap();
+        assert!(e.latched && e.mux_flag == 1 && e.cause == 3);
+        assert!(estop_status(&[0, 1, 0, 0, 1, 0, 0]).is_none());
+    }
+
+    // The same bytes as TeleopMessages.LayoutMatchesTheOperator in test/test_teleop_messages.cpp.
+    #[test]
+    fn applied_layout_matches_the_vehicle() {
+        let b = [1, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f, 0, 0, 0, 0, 0, 0, 0xd0, 0xbf];
+        assert_eq!(decode_applied(&b), Some((0.5, -0.25)));
+    }
+
+    #[test]
+    fn twist_fields() {
+        let mut b = vec![0u8, 1, 0, 0];
+        for v in [0.4f64, 0.0, 0.0, 0.0, 0.0, -0.2] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(twist(&b), Some((0.4, -0.2)));
+        assert!(twist(&b[..40]).is_none());
+    }
+
+    #[test]
+    fn hunter_status_leading_fields() {
+        let mut b = vec![0u8, 1, 0, 0];
+        b.extend_from_slice(&[0; 8]); // stamp
+        b.extend_from_slice(&1u32.to_le_bytes()); // frame_id: one NUL
+        b.push(0);
+        b.extend_from_slice(&[0; 3]); // align to 8
+        b.extend_from_slice(&0.8f64.to_le_bytes());
+        b.extend_from_slice(&0.1f64.to_le_bytes());
+        b.extend_from_slice(&[2, 1]);
+        b.extend_from_slice(&7u16.to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&25.5f64.to_le_bytes());
+        let s = hunter_status(&b).unwrap();
+        assert!(s.linear_mps == 0.8 && s.steering_rad == 0.1 && s.vehicle_state == 2 && s.control_mode == 1);
+        assert!(s.error_code == 7 && s.battery_v == 25.5);
     }
 }

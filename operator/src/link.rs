@@ -12,7 +12,6 @@ use zenoh::{Session, Wait};
 use crate::video::Decoder;
 use crate::wire;
 
-const VIDEO_STREAM: &str = "front_cam";
 const KEYFRAME_REPEAT: Duration = Duration::from_millis(200);
 const COMMAND_TTL_MS: u64 = 2000;
 const DELAY_WINDOW: Duration = Duration::from_secs(10);
@@ -35,15 +34,26 @@ pub struct StreamStat {
     pub last: Option<Instant>,
 }
 
+/// One teleop video stream: what arrived and its own decoder.
+pub struct Camera {
+    pub frames: u64,
+    pub bytes: u64,
+    pub lost: u64,
+    /// The newest frame's stream sequence: frames the vehicle sent, received or not.
+    pub seq: u64,
+    pub keyframes: u64,
+    pub last: Option<Instant>,
+    // Sums over the frames since the screen last read them: one-way delay minus its windowed
+    // minimum (valid across hosts), and the raw one-way delay (valid on one host only).
+    pub delay_sum: (f64, f64, u64),
+    pub decoder: Arc<Decoder>,
+}
+
 #[derive(Default)]
 pub struct Status {
-    pub video_frames: u64,
-    pub video_bytes: u64,
-    pub video_lost: u64,
-    /// The newest frame's stream sequence: frames the vehicle sent, received or not.
-    pub video_seq: u64,
-    pub keyframes: u64,
-    pub video_last: Option<Instant>,
+    pub cameras: BTreeMap<String, Camera>,
+    /// The camera on the main view; driving needs it fresh. Empty until the first frame.
+    pub main_camera: String,
     pub streams: BTreeMap<String, StreamStat>,
     pub speed_mps: Option<f64>,
     pub gps: Option<(f64, f64)>,
@@ -54,9 +64,6 @@ pub struct Status {
     pub last_result: Option<String>,
     pub note: String,
     pub sent: u64,
-    // Sums over the frames since the screen last read them: one-way delay minus its windowed
-    // minimum (valid across hosts), and the raw one-way delay (valid on one host only).
-    pub delay_sum: (f64, f64, u64),
     /// Vehicle processes whose liveliness token the router shows: <prefix>/alive/<name>.
     pub alive: BTreeSet<String>,
     pub last_sent: (f64, f64, bool),
@@ -64,8 +71,29 @@ pub struct Status {
     /// each was measured.
     pub vehicle_rtt: Option<(Duration, Instant)>,
     pub operator_rtt: Option<(Duration, Instant)>,
+    /// The vehicle's view of its uplink, with when it arrived.
+    pub vehicle_link: Option<(wire::VehicleLink, Instant)>,
+    /// The velocity command the vehicle published, with when it arrived.
+    pub applied: Option<((f64, f64), Instant)>,
     pub mux: Option<wire::MuxStatus>,
-    pub estop_latched: Option<bool>,
+    pub estop: Option<wire::EStop>,
+    pub base: Option<wire::Base>,
+    /// hunter_mux's output to the base, with when it arrived; it is sent only while a source is
+    /// selected.
+    pub final_cmd: Option<((f64, f64), Instant)>,
+}
+
+impl Status {
+    pub fn main(&self) -> Option<&Camera> {
+        self.cameras.get(&self.main_camera)
+    }
+}
+
+// Receive state of one video stream.
+struct Rx {
+    gaps: Gaps,
+    pieces: wire::Reassembler,
+    window: VecDeque<(Instant, i64)>,
 }
 
 // The first frame after joining needs a keyframe too: the encoder's GOP never ends.
@@ -174,47 +202,70 @@ fn config(connect: &[String]) -> anyhow::Result<zenoh::Config> {
 }
 
 impl Link {
-    pub fn open(connect: &[String], prefix: &str, robot: &str, decoder: Arc<Decoder>, ack_monitor: bool) -> anyhow::Result<Self> {
+    pub fn open(connect: &[String], prefix: &str, robot: &str, ack_monitor: bool) -> anyhow::Result<Self> {
         let session = zenoh::open(config(connect)?).wait().map_err(|e| anyhow::anyhow!("{e}"))?;
         let status = Arc::new(Mutex::new(Status::default()));
         let mut subs = Vec::new();
 
         let (s, st, p) = (session.clone(), status.clone(), prefix.to_string());
-        let gaps = Mutex::new(Gaps { next: None, awaiting: true, last_request: None });
-        let video_pieces = Mutex::new(wire::Reassembler::default());
-        let window: Mutex<VecDeque<(Instant, i64)>> = Mutex::new(VecDeque::new());
+        let rx: Mutex<BTreeMap<String, Rx>> = Mutex::new(BTreeMap::new());
         subs.push(
             session
-                .declare_subscriber(format!("{prefix}/teleop/data/{VIDEO_STREAM}"))
+                .declare_subscriber(format!("{prefix}/teleop/data/*"))
                 .callback(move |sample: Sample| {
                     let Some(h) = sample.attachment().and_then(|a| wire::decode_header(&a.to_bytes())) else { return };
                     control_put(&s, format!("{p}/teleop/ack"), wire::encode_ack(h.seq, unix_ns()));
-                    let Some(bytes) = video_pieces.lock().unwrap().add(&h, sample.payload().to_bytes().to_vec()) else { return };
-                    let (lost, request) = gaps.lock().unwrap().arrival(h.stream_seq, h.keyframe);
-                    if request {
-                        control_put(&s, format!("{p}/teleop/keyframe"), VIDEO_STREAM.as_bytes().to_vec());
-                    }
-                    let raw = monotonic_raw_ns() - h.sent_ns;
-                    let queue = {
-                        let mut w = window.lock().unwrap();
-                        w.push_back((Instant::now(), raw));
-                        while w.front().is_some_and(|(t, _)| t.elapsed() > DELAY_WINDOW) {
-                            w.pop_front();
+                    let name = sample.key_expr().as_str().rsplit('/').next().unwrap_or("").to_string();
+                    let (bytes, lost, request, queue, raw) = {
+                        let mut rx = rx.lock().unwrap();
+                        let r = rx.entry(name.clone()).or_insert_with(|| Rx {
+                            gaps: Gaps { next: None, awaiting: true, last_request: None },
+                            pieces: wire::Reassembler::default(),
+                            window: VecDeque::new(),
+                        });
+                        let Some(bytes) = r.pieces.add(&h, sample.payload().to_bytes().to_vec()) else { return };
+                        let (lost, request) = r.gaps.arrival(h.stream_seq, h.keyframe);
+                        let raw = monotonic_raw_ns() - h.sent_ns;
+                        r.window.push_back((Instant::now(), raw));
+                        while r.window.front().is_some_and(|(t, _)| t.elapsed() > DELAY_WINDOW) {
+                            r.window.pop_front();
                         }
-                        raw - w.iter().map(|(_, d)| *d).min().unwrap_or(raw)
+                        let queue = raw - r.window.iter().map(|(_, d)| *d).min().unwrap_or(raw);
+                        (bytes, lost, request, queue, raw)
                     };
-                    {
-                        let mut st = st.lock().unwrap();
-                        st.video_frames += 1;
-                        st.video_bytes += bytes.len() as u64;
-                        st.video_lost += lost;
-                        st.video_seq = h.stream_seq;
-                        st.keyframes += h.keyframe as u64;
-                        st.video_last = Some(Instant::now());
-                        st.delay_sum.0 += queue as f64 / 1e6;
-                        st.delay_sum.1 += raw as f64 / 1e6;
-                        st.delay_sum.2 += 1;
+                    if request {
+                        control_put(&s, format!("{p}/teleop/keyframe"), name.as_bytes().to_vec());
                     }
+                    let decoder = {
+                        let mut st = st.lock().unwrap();
+                        if st.main_camera.is_empty() {
+                            st.main_camera = name.clone();
+                        }
+                        if !st.cameras.contains_key(&name) {
+                            let Ok(d) = Decoder::new() else { return };
+                            st.cameras.insert(name.clone(), Camera {
+                                frames: 0,
+                                bytes: 0,
+                                lost: 0,
+                                seq: 0,
+                                keyframes: 0,
+                                last: None,
+                                delay_sum: (0.0, 0.0, 0),
+                                decoder: Arc::new(d),
+                            });
+                        }
+                        let c = st.cameras.get_mut(&name).unwrap();
+                        c.frames += 1;
+                        c.bytes += bytes.len() as u64;
+                        c.lost += lost;
+                        c.seq = h.stream_seq;
+                        c.keyframes += h.keyframe as u64;
+                        c.last = Some(Instant::now());
+                        c.delay_sum.0 += queue as f64 / 1e6;
+                        c.delay_sum.1 += raw as f64 / 1e6;
+                        c.delay_sum.2 += 1;
+                        c.decoder.clone()
+                    };
                     decoder.push(&bytes);
                 })
                 .wait()
@@ -241,12 +292,17 @@ impl Link {
                     entry.bytes += raw.len() as u64;
                     entry.last = Some(Instant::now());
                     let msg_type = entry.msg_type.clone();
+                    let name_is_final = sample.key_expr().as_str().ends_with("/final_cmd");
                     if let Some(cdr) = cdr {
                         match msg_type.as_str() {
                             "nav_msgs/msg/Odometry" => st.speed_mps = wire::odometry_speed(&cdr).or(st.speed_mps),
                             "sensor_msgs/msg/NavSatFix" => st.gps = wire::navsatfix(&cdr).or(st.gps),
                             "hunter_mux_msgs/msg/MuxStatus" => st.mux = wire::mux_status(&cdr).or(st.mux),
-                            "hunter_mux_msgs/msg/EStopStatus" => st.estop_latched = wire::estop_latched(&cdr).or(st.estop_latched),
+                            "hunter_mux_msgs/msg/EStopStatus" => st.estop = wire::estop_status(&cdr).or(st.estop),
+                            "hunter_msgs/msg/HunterStatus" => st.base = wire::hunter_status(&cdr).or(st.base),
+                            "geometry_msgs/msg/Twist" if name_is_final => {
+                                st.final_cmd = wire::twist(&cdr).map(|t| (t, Instant::now())).or(st.final_cmd)
+                            }
                             _ => {}
                         }
                     }
@@ -310,8 +366,25 @@ impl Link {
             session
                 .declare_subscriber(format!("{prefix}/teleop/ctl/hop"))
                 .callback(move |sample: Sample| {
-                    if let Some(ns) = wire::decode_hop(&sample.payload().to_bytes()) {
-                        st.lock().unwrap().vehicle_rtt = Some((Duration::from_nanos(ns), Instant::now()));
+                    if let Some(v) = wire::decode_hop(&sample.payload().to_bytes()) {
+                        let mut st = st.lock().unwrap();
+                        if v.rtt_ns > 0 {
+                            st.vehicle_rtt = Some((Duration::from_nanos(v.rtt_ns), Instant::now()));
+                        }
+                        st.vehicle_link = Some((v, Instant::now()));
+                    }
+                })
+                .wait()
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        );
+
+        let st = status.clone();
+        subs.push(
+            session
+                .declare_subscriber(format!("{prefix}/teleop/ctl/applied"))
+                .callback(move |sample: Sample| {
+                    if let Some(a) = wire::decode_applied(&sample.payload().to_bytes()) {
+                        st.lock().unwrap().applied = Some((a, Instant::now()));
                     }
                 })
                 .wait()

@@ -25,7 +25,7 @@ are Rust and need no ROS 2:
 | `tierlink/wire.hpp`            | The data header, acknowledgements, and gap tracking on the receiver                                                     |
 | `tierlink/zenoh_link.hpp`      | `Uplink` sends one tier's streams over its own session; `Receiver` delivers both tiers on the server                    |
 | `tierlink/control.hpp`         | Small control messages in either direction, and the server's session epochs                                             |
-| `tierlink/teleop_messages.hpp` | Teleop control messages: arm request, motion command, stop and arm state                                                |
+| `tierlink/teleop_messages.hpp` | Teleop control messages: arm request, motion command, stop, arm state, the vehicle's link and its applied command       |
 | `tierlink/params.hpp`          | The parameter file (`config/params.yaml`) for the edge, the server and the client                                       |
 
 Delivery is one of three:
@@ -102,7 +102,7 @@ tierlink_edge --params config/params.yaml --prefix scv/r01 --listen tcp/127.0.0.
 
 `tierlink_server` is a Zenoh router for vehicles and operators and the receiver of both tiers. It
 answers `<prefix>/server/ping`, so a vehicle and an operator can each time their hop to it with
-`ping_server`. It prints per-stream counts every second and can write a stream to a file; an H.265
+`ping_server`; fleetd answers it too, for any prefix. It prints per-stream counts every second and can write a stream to a file; an H.265
 stream written this way plays as is.
 
 ```bash
@@ -118,11 +118,21 @@ the vehicle side and the operator, with the TCP and UDP measurements behind it, 
 ## Operator
 
 `operator/` is a desktop operator in Rust (`cargo run --release -- --connect
-tcp/<server>:7447 --prefix scv/r01 --robot r01`). It shows the front camera, the vehicle's state
-and the link, and sends the drive input (hold Space with W/S/A/D, or RB with the sticks), arm, stop,
-e-stop, e-stop reset and the mux mode (a `cmd_mode` command to the vehicle's monitor tier). The
-dead-man counts as released while no frame arrived for 500 ms. The link panel shows half the round
-trip from the vehicle to the server and from the server to the operator.
+tcp/<server>:7447 --prefix scv/r01 --robot r01`). It shows every camera of the teleop tier
+(`<prefix>/teleop/data/*`, one decoder each), one large and the others in a strip below; clicking
+one makes it the large view. It sends the drive input (hold Space with W/S/A/D, or RB with the
+sticks), arm, stop, e-stop, e-stop reset and the mux mode (a `cmd_mode` command to the vehicle's
+monitor tier). The dead-man counts as released while the large view got no frame for 500 ms.
+
+The top bar shows states as filled pills (link, arm state, e-stop) above the row of buttons. The
+right panel shows:
+
+| Section | Content                                                                                                                                                                                                          |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Link    | Each hop (server - operator, vehicle - server): connected or lost and half its round trip; the vehicle's uplink as it reports it (`hop`: sent, acked, lost, queue, stall, tier budgets); the vehicle's processes |
+| Command | What this operator sent, what teleop_control passed after its limits (`applied`), what hunter_mux sends to the base (`final_cmd`), what the base reports, the speed limit and the last server command            |
+| Vehicle | Odometry speed, the base's state, error code and battery (`hunter_status`), position, the mux mode, source and inputs                                                                                            |
+| E-stop  | Latched or clear, who latched it (hunter_mux, bridge, operator or server) and the causes still active                                                                                                            |
 
 The fleet panel lists fleetd's vehicles (`fleet/vehicles`) with their live processes; `drive`
 switches to another vehicle while this one is disarmed. The `History` window asks fleetd for one

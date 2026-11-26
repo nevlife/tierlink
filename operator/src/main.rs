@@ -1,5 +1,6 @@
-//! Operator prototype: one window with the front camera, the vehicle's state, the drive input
-//! and the commands, fleetd's vehicle list to pick the vehicle, and its recent history.
+//! Operator prototype: one window with the vehicle's cameras (one large, the others small), the
+//! vehicle's state, the drive input and the commands, fleetd's vehicle list to pick the vehicle,
+//! and its recent history.
 //!
 //! teleop_operator_gui [--connect tcp/<server>:<port>?rel=1,udp/<server>:<port>?rel=0] [--prefix scv/r01]
 //!     [--robot r01] [--ack-monitor]
@@ -44,16 +45,22 @@ fn args() -> Args {
     a
 }
 
-struct Rates {
-    at: Instant,
-    video: (u64, u64, u64),
-    streams: Vec<(String, u64)>,
-    video_fps: f64,
-    video_kbps: f64,
+/// One camera's rates over the last second.
+#[derive(Default)]
+struct CameraRate {
+    counts: (u64, u64, u64),
+    fps: f64,
+    kbps: f64,
     decoded_fps: f64,
     queue_ms: f64,
     one_way_ms: f64,
     decode_ms: f64,
+}
+
+struct Rates {
+    at: Instant,
+    cameras: std::collections::BTreeMap<String, CameraRate>,
+    streams: Vec<(String, u64)>,
     server: bool,
     stream_hz: std::collections::BTreeMap<String, f64>,
 }
@@ -76,10 +83,9 @@ struct App {
     ack_monitor: bool,
     vehicles: Shared<Result<Vec<link::Vehicle>, String>>,
     history: History,
-    decoder: Arc<video::Decoder>,
     input: input::Input,
     drive: input::Drive,
-    texture: Option<egui::TextureHandle>,
+    textures: std::collections::BTreeMap<String, egui::TextureHandle>,
     last_poll: Instant,
     shared: Arc<Mutex<(input::Drive, Instant)>>,
     rates: Rates,
@@ -105,7 +111,7 @@ fn diagnose(server: bool, st: &link::Status) -> (&'static str, egui::Color32) {
     if !VEHICLE_NODES.iter().any(|n| st.alive.contains(*n)) {
         return ("VEHICLE LOST: server is up", red);
     }
-    if !st.alive.contains("teleop_video") || st.video_last.is_none_or(|t| t.elapsed() > VIDEO_STALE) {
+    if !st.alive.contains("teleop_video") || st.main().and_then(|c| c.last).is_none_or(|t| t.elapsed() > VIDEO_STALE) {
         return ("vehicle connected, video stopped", orange);
     }
     if !st.alive.contains("teleop_control") {
@@ -118,8 +124,9 @@ fn armed(st: &link::Status) -> bool {
     st.arm.as_ref().is_some_and(|a| a.armed && st.session.as_ref().is_some_and(|s| s.1 == a.epoch))
 }
 
+/// Only the camera on the main view counts: the operator drives by what it looks at.
 fn video_fresh(st: &link::Status) -> bool {
-    st.video_last.is_some_and(|t| t.elapsed() < VIDEO_DEADMAN)
+    st.main().and_then(|c| c.last).is_some_and(|t| t.elapsed() < VIDEO_DEADMAN)
 }
 
 fn hop_ms(rtt: Option<(Duration, Instant)>) -> String {
@@ -129,24 +136,50 @@ fn hop_ms(rtt: Option<(Duration, Instant)>) -> String {
     }
 }
 
-fn mux_text(st: &link::Status) -> String {
-    let estop = match st.estop_latched {
-        Some(true) => "E-STOP LATCHED",
-        Some(false) => "e-stop clear",
-        None => "e-stop unknown",
-    };
-    let Some(m) = st.mux else { return format!("{estop}, mux unknown") };
-    let mode = match m.mode {
+fn mode_name(mode: i8) -> &'static str {
+    match mode {
         MODE_NAV => "navigation",
         MODE_REMOTE => "remote",
         _ => "idle",
-    };
-    let source = match m.source {
+    }
+}
+
+fn source_name(source: i8) -> &'static str {
+    match source {
         0 => "navigation",
         1 => "teleop",
         _ => "none",
-    };
-    format!("{estop}, mode {mode}, driving {source}{}", if m.remote_allowed { "" } else { ", remote not allowed" })
+    }
+}
+
+/// hunter_mux's latch_cause: who stopped the vehicle.
+fn estop_cause(cause: i8) -> &'static str {
+    match cause {
+        1 => "vehicle (remote mode, navigation input, no teleop)",
+        2 => "vehicle (bridge flag)",
+        3 => "operator",
+        4 => "server command",
+        _ => "-",
+    }
+}
+
+fn kbps(bps: u64) -> String {
+    format!("{:.0} kbit/s", bps as f64 / 1000.0)
+}
+
+fn ms(ns: u64) -> String {
+    format!("{:.0} ms", ns as f64 / 1e6)
+}
+
+/// A label and its value in a two-column grid.
+fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
+    ui.label(key);
+    ui.label(value);
+    ui.end_row();
+}
+
+fn stale(at: Instant) -> bool {
+    at.elapsed() > RTT_STALE
 }
 
 /// What fleetd kept: how much, over how long, and for odometry the speed over time.
@@ -177,6 +210,35 @@ fn history_view(ui: &mut egui::Ui, messages: &[(u64, Vec<u8>)], msg_type: &str) 
     ui.label(format!("speed, full scale {top:.1} m/s"));
 }
 
+/// A state, not a control: a filled pill that does not react to the pointer, unlike a button.
+fn badge(ui: &mut egui::Ui, text: impl Into<String>, fill: egui::Color32) {
+    egui::Frame::new().fill(fill).corner_radius(12).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+        ui.label(egui::RichText::new(text).strong().color(egui::Color32::WHITE));
+    });
+}
+
+fn on_off(ui: &mut egui::Ui, good: bool, yes: &str, no: &str) {
+    let (text, color) = if good { (yes, egui::Color32::from_rgb(60, 190, 100)) } else { (no, egui::Color32::from_rgb(230, 80, 80)) };
+    ui.colored_label(color, egui::RichText::new(text).strong());
+}
+
+/// The default dark theme draws labels small and grey; the values here are read while driving.
+fn style(ctx: &egui::Context) {
+    use egui::{FontFamily, FontId, TextStyle};
+    ctx.style_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(15.0, FontFamily::Monospace)),
+        ]
+        .into();
+        s.visuals.override_text_color = Some(egui::Color32::from_gray(235));
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+    });
+}
+
 fn age(t: Option<Instant>) -> String {
     match t {
         Some(t) => format!("{:.1} s", t.elapsed().as_secs_f64()),
@@ -192,12 +254,12 @@ impl App {
             self.link.status.lock().unwrap().note = "stop before picking another vehicle".into();
             return;
         }
-        match link::Link::open(&self.connect, &v.prefix, &v.id, self.decoder.clone(), self.ack_monitor) {
+        match link::Link::open(&self.connect, &v.prefix, &v.id, self.ack_monitor) {
             Ok(l) => {
                 let l = Arc::new(l);
                 *self.current.lock().unwrap() = l.clone();
                 self.link = l;
-                self.texture = None;
+                self.textures.clear();
                 self.history.result = Arc::new(Mutex::new(None));
             }
             Err(e) => self.link.status.lock().unwrap().note = format!("cannot open {}: {e}", v.id),
@@ -279,21 +341,24 @@ impl App {
         }
         self.rates.server = self.link.server_connected();
         let mut st = self.link.status.lock().unwrap();
-        let (q, r, n) = std::mem::take(&mut st.delay_sum);
-        if n > 0 {
-            self.rates.queue_ms = q / n as f64;
-            self.rates.one_way_ms = r / n as f64;
+        for (name, c) in st.cameras.iter_mut() {
+            let r = self.rates.cameras.entry(name.clone()).or_default();
+            let (q, raw, n) = std::mem::take(&mut c.delay_sum);
+            if n > 0 {
+                r.queue_ms = q / n as f64;
+                r.one_way_ms = raw / n as f64;
+            }
+            let (ds, dn) = std::mem::take(&mut *c.decoder.decode_sum.lock().unwrap());
+            if dn > 0 {
+                r.decode_ms = ds / dn as f64;
+            }
+            let decoded = *c.decoder.decoded.lock().unwrap();
+            let (f, b, d) = r.counts;
+            r.fps = (c.frames - f) as f64 / dt;
+            r.kbps = (c.bytes - b) as f64 * 8.0 / 1000.0 / dt;
+            r.decoded_fps = (decoded - d) as f64 / dt;
+            r.counts = (c.frames, c.bytes, decoded);
         }
-        let (ds, dn) = std::mem::take(&mut *self.decoder.decode_sum.lock().unwrap());
-        if dn > 0 {
-            self.rates.decode_ms = ds / dn as f64;
-        }
-        let decoded = *self.decoder.decoded.lock().unwrap();
-        let (f, b, d) = self.rates.video;
-        self.rates.video_fps = (st.video_frames - f) as f64 / dt;
-        self.rates.video_kbps = (st.video_bytes - b) as f64 * 8.0 / 1000.0 / dt;
-        self.rates.decoded_fps = (decoded - d) as f64 / dt;
-        self.rates.video = (st.video_frames, st.video_bytes, decoded);
         let before: std::collections::BTreeMap<_, _> = self.rates.streams.drain(..).collect();
         for (name, s) in &st.streams {
             let hz = (s.count - before.get(name).copied().unwrap_or(s.count)) as f64 / dt;
@@ -301,6 +366,119 @@ impl App {
             self.rates.streams.push((name.clone(), s.count));
         }
         self.rates.at = Instant::now();
+    }
+
+    /// The path in both hops, each with its delay and whether it is up, and the vehicle's uplink
+    /// as it measures it.
+    fn link_panel(&self, ui: &mut egui::Ui, st: &link::Status) {
+        ui.heading("Link");
+        egui::Grid::new("link").num_columns(2).show(ui, |ui| {
+            ui.label("server - operator");
+            on_off(ui, self.rates.server, "connected", "lost");
+            ui.end_row();
+            row(ui, "  delay (half round trip)", hop_ms(st.operator_rtt));
+            ui.label("vehicle - server");
+            let vehicle_up = st.vehicle_link.is_some_and(|(_, at)| !stale(at)) && VEHICLE_NODES.iter().any(|n| st.alive.contains(*n));
+            on_off(ui, vehicle_up, "connected", "lost");
+            ui.end_row();
+            row(ui, "  delay (half round trip)", hop_ms(st.vehicle_rtt));
+            if let Some((v, at)) = st.vehicle_link.filter(|(_, at)| !stale(*at)) {
+                row(ui, "  uplink sent / acked", format!("{} / {}", kbps(v.sent_bps), kbps(v.acked_bps)));
+                row(ui, "  uplink lost", kbps(v.lost_bps));
+                row(ui, "  queue / stall", format!("{} / {}", ms(v.queue_ns), ms(v.stall_ns)));
+                row(ui, "  budget teleop / monitor", format!("{} / {}", kbps(v.teleop_budget_bps), kbps(v.monitor_budget_bps)));
+                row(ui, "  reported", format!("{:.1} s ago", at.elapsed().as_secs_f64()));
+            }
+            for n in VEHICLE_NODES {
+                ui.label(format!("  {n}"));
+                on_off(ui, st.alive.contains(n), "alive", "gone");
+                ui.end_row();
+            }
+        });
+    }
+
+    /// What this operator sent next to what the vehicle published after its guard and limits.
+    fn command_panel(&self, ui: &mut egui::Ui, st: &link::Status) {
+        ui.heading("Command");
+        egui::Grid::new("command").num_columns(2).show(ui, |ui| {
+            let (l, a, d) = st.last_sent;
+            row(ui, "operator sent", format!("{l:+.2} m/s {a:+.2} rad/s{}", if d { ", dead-man held" } else { "" }));
+            row(ui, "  commands sent", st.sent.to_string());
+            let twist = |t: Option<((f64, f64), Instant)>| {
+                t.map_or("-".into(), |((l, a), at)| format!("{l:+.2} m/s {a:+.2} rad/s ({:.1} s ago)", at.elapsed().as_secs_f64()))
+            };
+            row(ui, "teleop_control passed", twist(st.applied));
+            row(ui, "mux output (final_cmd)", twist(st.final_cmd));
+            row(ui, "base reported", st.base.map_or("-".into(), |b| format!("{:+.2} m/s, steering {:+.1} deg", b.linear_mps, b.steering_rad.to_degrees())));
+            let limit = st.arm.as_ref().filter(|a| a.armed && !a.reason.is_empty()).map(|a| a.reason.clone());
+            match limit {
+                Some(r) => {
+                    ui.label("  limit");
+                    ui.colored_label(egui::Color32::from_rgb(230, 180, 40), r);
+                    ui.end_row();
+                }
+                None => row(ui, "  limit", "none"),
+            }
+            row(ui, "session", st.session.as_ref().map_or("-".into(), |(_, e)| format!("epoch {e}")));
+            row(ui, "last server command", st.last_result.clone().unwrap_or("-".into()));
+        });
+    }
+
+    /// What the vehicle reports about itself: odometry, the base, the mux and its e-stop.
+    fn ego_panel(&self, ui: &mut egui::Ui, st: &link::Status) {
+        ui.heading("Vehicle");
+        egui::Grid::new("ego").num_columns(2).show(ui, |ui| {
+            row(ui, "speed (odometry)", st.speed_mps.map_or("-".into(), |v| format!("{v:+.2} m/s")));
+            match st.base {
+                Some(b) => {
+                    row(ui, "base speed / steering", format!("{:+.2} m/s / {:+.1} deg", b.linear_mps, b.steering_rad.to_degrees()));
+                    row(ui, "base state / control", format!("{} / {}", b.vehicle_state, b.control_mode));
+                    ui.label("base error code");
+                    if b.error_code == 0 {
+                        ui.label("0");
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("0x{:04x}", b.error_code));
+                    }
+                    ui.end_row();
+                    row(ui, "battery", format!("{:.1} V", b.battery_v));
+                }
+                None => row(ui, "base", "no hunter_status"),
+            }
+            row(ui, "position", st.gps.map_or("-".into(), |(la, lo)| format!("{la:.6}, {lo:.6}")));
+            match st.mux {
+                Some(m) => {
+                    row(ui, "mux mode / driving", format!("{} / {}", mode_name(m.mode), source_name(m.source)));
+                    ui.label("  remote allowed");
+                    on_off(ui, m.remote_allowed, "yes", "no");
+                    ui.end_row();
+                    row(
+                        ui,
+                        "  inputs",
+                        format!(
+                            "navigation {}, teleop {}, output {}",
+                            if m.nav_active { "on" } else { "off" },
+                            if m.teleop_active { "on" } else { "off" },
+                            if m.final_active { "on" } else { "off" }
+                        ),
+                    );
+                }
+                None => row(ui, "mux", "no mux_status"),
+            }
+        });
+        ui.add_space(6.0);
+        ui.heading("E-stop");
+        egui::Grid::new("estop").num_columns(2).show(ui, |ui| {
+            match st.estop {
+                Some(e) => {
+                    ui.label("state");
+                    on_off(ui, !e.latched, "clear", "LATCHED");
+                    ui.end_row();
+                    row(ui, "latched by", estop_cause(e.cause));
+                    row(ui, "active causes", format!("mux flag {}, bridge flag {}", e.mux_flag, e.bridge_flag));
+                }
+                None => row(ui, "state", "no estop_status"),
+            }
+        });
     }
 }
 
@@ -320,26 +498,55 @@ impl eframe::App for App {
         *self.shared.lock().unwrap() = (self.drive, Instant::now());
         self.update_rates();
 
-        if let Some(f) = self.decoder.latest.lock().unwrap().take() {
+        let frames: Vec<(String, video::Frame)> = {
+            let st = self.link.status.lock().unwrap();
+            st.cameras.iter().filter_map(|(n, c)| c.decoder.latest.lock().unwrap().take().map(|f| (n.clone(), f))).collect()
+        };
+        for (name, f) in frames {
             let image = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba);
-            match &mut self.texture {
+            match self.textures.get_mut(&name) {
                 Some(t) => t.set(image, egui::TextureOptions::LINEAR),
-                None => self.texture = Some(ctx.load_texture("front_cam", image, egui::TextureOptions::LINEAR)),
+                None => {
+                    let t = ctx.load_texture(name.clone(), image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(name, t);
+                }
             }
         }
 
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+            let st = self.link.status.lock().unwrap();
+            let (text, color) = match &st.arm {
+                Some(a) if a.armed && !a.reason.is_empty() => (format!("ARMED  epoch {}, {}", a.epoch, a.reason), egui::Color32::from_rgb(170, 130, 0)),
+                Some(a) if a.armed => (format!("ARMED  epoch {}", a.epoch), egui::Color32::from_rgb(30, 140, 70)),
+                Some(a) => (format!("DISARMED: {}", a.reason), egui::Color32::from_rgb(190, 100, 20)),
+                None => ("NO VEHICLE STATE".to_string(), egui::Color32::from_gray(90)),
+            };
+            let note = st.note.clone();
+            let (link_text, link_color) = diagnose(self.rates.server, &st);
+            let estop = st.estop;
+            drop(st);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let st = self.link.status.lock().unwrap();
-                let (text, color) = match &st.arm {
-                    Some(a) if a.armed && !a.reason.is_empty() => (format!("ARMED  epoch {}, {}", a.epoch, a.reason), egui::Color32::from_rgb(200, 170, 40)),
-                    Some(a) if a.armed => (format!("ARMED  epoch {}", a.epoch), egui::Color32::from_rgb(40, 170, 80)),
-                    Some(a) => (format!("DISARMED: {}", a.reason), egui::Color32::from_rgb(200, 120, 40)),
-                    None => ("NO VEHICLE STATE".to_string(), egui::Color32::GRAY),
-                };
-                let note = st.note.clone();
-                let (link_text, link_color) = diagnose(self.rates.server, &st);
-                drop(st);
+                ui.label("link");
+                badge(ui, link_text, link_color);
+                ui.add_space(12.0);
+                ui.label("vehicle");
+                badge(ui, text, color);
+                ui.add_space(12.0);
+                ui.label("e-stop");
+                match estop {
+                    Some(e) if e.latched => badge(ui, format!("LATCHED by {}", estop_cause(e.cause)), egui::Color32::from_rgb(180, 30, 30)),
+                    Some(_) => badge(ui, "clear", egui::Color32::from_rgb(30, 140, 70)),
+                    None => badge(ui, "unknown", egui::Color32::from_gray(90)),
+                }
+                if !note.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(note);
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label("drive");
                 if ui.button("Arm").clicked() {
                     let link = self.link.clone();
                     std::thread::spawn(move || link.arm());
@@ -348,89 +555,56 @@ impl eframe::App for App {
                     self.link.stop();
                 }
                 ui.separator();
-                if ui.button("Send command: stop").clicked() {
-                    self.link.command("stop", &EMPTY_CDR);
-                }
-                ui.separator();
+                ui.label("e-stop");
                 let estop = egui::Button::new(egui::RichText::new("E-STOP").strong().color(egui::Color32::WHITE))
                     .fill(egui::Color32::from_rgb(190, 30, 30));
                 if ui.add(estop).clicked() {
                     self.link.estop();
                 }
-                if ui.button("Reset e-stop").clicked() {
+                if ui.button("Reset").clicked() {
                     self.link.estop_reset();
                 }
-                if ui.button("Mode: remote").clicked() {
+                ui.separator();
+                ui.label("mode");
+                if ui.button("Remote").clicked() {
                     self.link.command("cmd_mode", &wire::cmd_mode_cdr(MODE_REMOTE));
                 }
-                if ui.button("Mode: navigation").clicked() {
+                if ui.button("Navigation").clicked() {
                     self.link.command("cmd_mode", &wire::cmd_mode_cdr(MODE_NAV));
+                }
+                ui.separator();
+                if ui.button("Send command: stop").clicked() {
+                    self.link.command("stop", &EMPTY_CDR);
                 }
                 if ui.button("History").clicked() {
                     self.history.open = !self.history.open;
                 }
-                ui.separator();
-                ui.colored_label(link_color, egui::RichText::new(link_text).strong());
-                ui.separator();
-                ui.colored_label(color, egui::RichText::new(text).strong());
-                if !note.is_empty() {
-                    ui.separator();
-                    ui.label(note);
-                }
             });
+            ui.add_space(4.0);
         });
 
-        egui::SidePanel::right("vehicle").min_width(260.0).show(ctx, |ui| {
-            let st = self.link.status.lock().unwrap();
-            ui.heading("Vehicle");
-            egui::Grid::new("state").num_columns(2).show(ui, |ui| {
-                ui.label("speed");
-                ui.label(st.speed_mps.map_or("-".into(), |v| format!("{v:.2} m/s")));
-                ui.end_row();
-                ui.label("position");
-                ui.label(st.gps.map_or("-".into(), |(la, lo)| format!("{la:.6}, {lo:.6}")));
-                ui.end_row();
-                ui.label("session");
-                ui.label(st.session.as_ref().map_or("-".into(), |(_, e)| format!("epoch {e}")));
-                ui.end_row();
-                ui.label("last command");
-                ui.label(st.last_result.clone().unwrap_or("-".into()));
-                ui.end_row();
-                ui.label("mux");
-                ui.label(mux_text(&st));
-                ui.end_row();
+        egui::SidePanel::right("vehicle").min_width(380.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let st = self.link.status.lock().unwrap();
+                self.link_panel(ui, &st);
+                ui.separator();
+                self.command_panel(ui, &st);
+                ui.separator();
+                self.ego_panel(ui, &st);
+                ui.separator();
+                ui.heading("Streams");
+                egui::Grid::new("streams").num_columns(3).striped(true).show(ui, |ui| {
+                    for (name, s) in &st.streams {
+                        ui.label(name);
+                        ui.label(format!("{:.1} Hz", self.rates.stream_hz.get(name).copied().unwrap_or(0.0)));
+                        ui.label(age(s.last));
+                        ui.end_row();
+                    }
+                });
+                drop(st);
+                ui.separator();
+                self.fleet(ui);
             });
-            ui.separator();
-            ui.heading("Link");
-            egui::Grid::new("link").num_columns(2).show(ui, |ui| {
-                ui.label("server");
-                ui.label(if self.rates.server { "connected" } else { "lost" });
-                ui.end_row();
-                ui.label("vehicle - server");
-                ui.label(hop_ms(st.vehicle_rtt));
-                ui.end_row();
-                ui.label("server - operator");
-                ui.label(hop_ms(st.operator_rtt));
-                ui.end_row();
-                for n in VEHICLE_NODES {
-                    ui.label(n);
-                    ui.label(if st.alive.contains(n) { "alive" } else { "gone" });
-                    ui.end_row();
-                }
-            });
-            ui.separator();
-            ui.heading("Streams");
-            egui::Grid::new("streams").num_columns(3).striped(true).show(ui, |ui| {
-                for (name, s) in &st.streams {
-                    ui.label(name);
-                    ui.label(format!("{:.1} Hz", self.rates.stream_hz.get(name).copied().unwrap_or(0.0)));
-                    ui.label(age(s.last));
-                    ui.end_row();
-                }
-            });
-            drop(st);
-            ui.separator();
-            self.fleet(ui);
         });
         self.history_window(ctx);
 
@@ -446,7 +620,7 @@ impl eframe::App for App {
                     } else if d.deadman {
                         egui::Color32::from_rgb(40, 170, 80)
                     } else {
-                        egui::Color32::GRAY
+                        egui::Color32::from_gray(235)
                     },
                     if blind {
                         "deadman released: video stale"
@@ -471,29 +645,83 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let st = self.link.status.lock().unwrap();
-            ui.label(format!(
-                "front_cam  {:.1} fps in, {:.1} fps decoded, {:.0} kbit/s, lost {}, keyframes {}, last {}",
-                self.rates.video_fps, self.rates.decoded_fps, self.rates.video_kbps, st.video_lost, st.keyframes, age(st.video_last)
-            ));
+            let main = st.main_camera.clone();
+            let cameras: Vec<(String, u64, u64, Option<Instant>)> =
+                st.cameras.iter().map(|(n, c)| (n.clone(), c.lost, c.keyframes, c.last)).collect();
             let (vehicle_hop, operator_hop) = (hop_ms(st.vehicle_rtt), hop_ms(st.operator_rtt));
             drop(st);
-            ui.label(format!(
-                "delay  network queue +{:.1} ms (over the 10 s minimum)   one-way {:.1} ms (same host only)   decode {:.1} ms   hops (half round trip): vehicle-server {}, server-operator {}",
-                self.rates.queue_ms,
-                self.rates.one_way_ms,
-                self.rates.decode_ms,
-                vehicle_hop,
-                operator_hop
-            ));
-            match &self.texture {
+            let rate = self.rates.cameras.get(&main);
+            egui::Grid::new("video_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                for (name, lost, keys, last) in &cameras {
+                    let r = self.rates.cameras.get(name);
+                    ui.strong(if *name == main { format!("{name} (main)") } else { name.clone() });
+                    ui.monospace(format!(
+                        "{:.1} fps in, {:.1} fps decoded, {:.0} kbit/s, lost {lost}, keyframes {keys}, last {}",
+                        r.map_or(0.0, |r| r.fps),
+                        r.map_or(0.0, |r| r.decoded_fps),
+                        r.map_or(0.0, |r| r.kbps),
+                        age(*last)
+                    ));
+                    ui.end_row();
+                }
+                ui.strong("delay");
+                ui.monospace(format!(
+                    "queue +{:.1} ms (over 10 s min), one-way {:.1} ms (one host only), decode {:.1} ms",
+                    rate.map_or(0.0, |r| r.queue_ms),
+                    rate.map_or(0.0, |r| r.one_way_ms),
+                    rate.map_or(0.0, |r| r.decode_ms)
+                ));
+                ui.end_row();
+                ui.strong("hops");
+                ui.monospace(format!("vehicle-server {vehicle_hop}, server-operator {operator_hop} (half round trip)"));
+                ui.end_row();
+            });
+            // The other cameras in a strip under the main view; clicking one makes it the main view.
+            let others: Vec<String> = cameras.iter().map(|c| c.0.clone()).filter(|n| *n != main).collect();
+            let strip = if others.is_empty() { 0.0 } else { 150.0 };
+            // A wide stats line can widen the ui past the panel; the picture keeps to what is visible.
+            let width = ui.clip_rect().right() - ui.cursor().left();
+            let avail = egui::vec2(width.min(ui.available_width()), ui.available_height() - strip);
+            let (area, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            match self.textures.get(&main) {
                 Some(t) => {
-                    let avail = ui.available_size();
                     let size = t.size_vec2();
-                    let scale = (avail.x / size.x).min(avail.y / size.y);
-                    ui.centered_and_justified(|ui| ui.image((t.id(), size * scale)));
+                    let shown = size * (area.width() / size.x).min(area.height() / size.y);
+                    egui::Image::new((t.id(), shown)).paint_at(ui, egui::Rect::from_center_size(area.center(), shown));
                 }
                 None => {
-                    ui.centered_and_justified(|ui| ui.label("waiting for video"));
+                    ui.painter().text(
+                        area.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "waiting for video",
+                        egui::FontId::proportional(18.0),
+                        egui::Color32::from_gray(235),
+                    );
+                }
+            }
+            if !others.is_empty() {
+                let mut pick = None;
+                ui.horizontal(|ui| {
+                    for name in &others {
+                        ui.vertical(|ui| {
+                            ui.label(name);
+                            match self.textures.get(name) {
+                                Some(t) => {
+                                    let size = t.size_vec2() * (110.0 / t.size_vec2().y);
+                                    let thumb = egui::Image::new((t.id(), size)).sense(egui::Sense::click());
+                                    if ui.add(thumb).on_hover_text("show on the main view").clicked() {
+                                        pick = Some(name.clone());
+                                    }
+                                }
+                                None => {
+                                    ui.label("no frame yet");
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(name) = pick {
+                    self.link.status.lock().unwrap().main_camera = name;
                 }
             }
         });
@@ -504,8 +732,7 @@ impl eframe::App for App {
 
 fn main() -> anyhow::Result<()> {
     let a = args();
-    let decoder = Arc::new(video::Decoder::new()?);
-    let link = Arc::new(link::Link::open(&a.connect, &a.prefix, &a.robot, decoder.clone(), a.ack_monitor)?);
+    let link = Arc::new(link::Link::open(&a.connect, &a.prefix, &a.robot, a.ack_monitor)?);
     let current = Arc::new(Mutex::new(link.clone()));
     let shared = Arc::new(Mutex::new((input::Drive::default(), Instant::now())));
     let (c, sh) = (current.clone(), shared.clone());
@@ -544,30 +771,20 @@ fn main() -> anyhow::Result<()> {
         ack_monitor: a.ack_monitor,
         vehicles,
         history: History { open: false, stream: String::new(), seconds: 60, result: Arc::new(Mutex::new(None)) },
-        decoder,
         input: input::Input::new(),
         drive: input::Drive::default(),
-        texture: None,
+        textures: Default::default(),
         last_poll: Instant::now(),
         shared: shared.clone(),
-        rates: Rates {
-            at: Instant::now(),
-            video: (0, 0, 0),
-            streams: Vec::new(),
-            video_fps: 0.0,
-            video_kbps: 0.0,
-            decoded_fps: 0.0,
-            queue_ms: 0.0,
-            one_way_ms: 0.0,
-            decode_ms: 0.0,
-            server: false,
-            stream_hz: Default::default(),
-        },
+        rates: Rates { at: Instant::now(), cameras: Default::default(), streams: Vec::new(), server: false, stream_hz: Default::default() },
     };
     eframe::run_native(
         &format!("teleop operator - {}", a.robot),
         eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 760.0]), ..Default::default() },
-        Box::new(|_| Ok(Box::new(app))),
+        Box::new(|cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }

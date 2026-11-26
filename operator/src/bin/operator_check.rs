@@ -32,7 +32,6 @@ const VEHICLE_PROCESSES: [&str; 3] = ["fleet_telemetry", "teleop_control", "tele
 
 struct Check {
     link: Arc<Link>,
-    decoder: Arc<video::Decoder>,
     connect: Vec<String>,
     prefix: String,
     robot: String,
@@ -54,6 +53,11 @@ fn wait_for(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
 impl Check {
     fn status<T>(&self, f: impl FnOnce(&Status) -> T) -> T {
         f(&self.link.status.lock().unwrap())
+    }
+
+    /// (frames, stream sequence, keyframes, lost, decoded) of the main camera, zero before it.
+    fn camera(&self) -> (u64, u64, u64, u64, u64) {
+        self.status(|s| s.main().map_or((0, 0, 0, 0, 0), |c| (c.frames, c.seq, c.keyframes, c.lost, *c.decoder.decoded.lock().unwrap())))
     }
 
     fn armed(&self) -> bool {
@@ -125,13 +129,12 @@ impl Check {
     }
 
     fn video(&self) -> Outcome {
-        wait_for(Duration::from_secs(10), || self.status(|s| s.video_frames) > 0);
-        let start = (self.status(|s| (s.video_frames, s.video_seq)), *self.decoder.decoded.lock().unwrap());
+        wait_for(Duration::from_secs(10), || self.camera().0 > 0);
+        let start = self.camera();
         std::thread::sleep(Duration::from_secs(5));
-        let (frames, seq, keys, lost) = self.status(|s| (s.video_frames, s.video_seq, s.keyframes, s.video_lost));
-        let decoded = *self.decoder.decoded.lock().unwrap();
-        let (f, sent, d) = ((frames - start.0.0) as f64 / 5.0, (seq - start.0.1) as f64 / 5.0, (decoded - start.1) as f64 / 5.0);
-        let size = self.decoder.latest.lock().unwrap().as_ref().map(|f| (f.width, f.height));
+        let (frames, seq, keys, lost, decoded) = self.camera();
+        let (f, sent, d) = ((frames - start.0) as f64 / 5.0, (seq - start.1) as f64 / 5.0, (decoded - start.4) as f64 / 5.0);
+        let size = self.status(|s| s.main().and_then(|c| c.decoder.latest.lock().unwrap().as_ref().map(|f| (f.width, f.height))));
         let detail = format!("{sent:.1} fps sent, {f:.1} received, {d:.1} decoded, {keys} keyframes, {lost} lost, frame {size:?}");
         if (sent - FPS).abs() > 1.5 || f < sent - 1.0 || d < f - 1.0 || keys == 0 {
             return Err(detail);
@@ -189,7 +192,7 @@ impl Check {
 
     fn takeover(&self) -> Outcome {
         // Opened first: a session takes longer to open than the watchdog.
-        let other = Link::open(&self.connect, &self.prefix, &self.robot, self.decoder.clone(), false).map_err(|e| e.to_string())?;
+        let other = Link::open(&self.connect, &self.prefix, &self.robot, false).map_err(|e| e.to_string())?;
         self.arm()?;
         let link = self.link.clone();
         let driving = std::thread::spawn(move || {
@@ -231,8 +234,8 @@ impl Check {
         self.arm()?;
         self.drive(0.8, Duration::from_secs(1));
         self.link.estop();
-        if !wait_for(Duration::from_secs(3), || self.status(|s| s.estop_latched == Some(true)) && !self.armed()) {
-            return Err(format!("latched {:?}, armed {}", self.status(|s| s.estop_latched), self.armed()));
+        if !wait_for(Duration::from_secs(3), || self.status(|s| s.estop.map(|e| e.latched) == Some(true)) && !self.armed()) {
+            return Err(format!("latched {:?}, armed {}", self.status(|s| s.estop.map(|e| e.latched)), self.armed()));
         }
         if self.arm().is_ok() {
             self.drive(0.8, Duration::from_secs(1));
@@ -242,7 +245,7 @@ impl Check {
         }
         self.link.stop();
         self.link.estop_reset();
-        if !wait_for(Duration::from_secs(3), || self.status(|s| s.estop_latched == Some(false))) {
+        if !wait_for(Duration::from_secs(3), || self.status(|s| s.estop.map(|e| e.latched) == Some(false))) {
             return Err("e-stop not released by the reset".into());
         }
         self.arm()?;
@@ -297,11 +300,10 @@ impl Check {
 
     /// Run while the vehicle's uplink loses packets: FEC rebuilds pieces, the picture keeps going.
     fn loss(&self) -> Outcome {
-        let start = self.status(|s| (s.video_frames, s.video_lost, s.keyframes));
-        let decoded = *self.decoder.decoded.lock().unwrap();
+        let start = self.camera();
         std::thread::sleep(Duration::from_secs(10));
-        let (f, l, k) = self.status(|s| (s.video_frames - start.0, s.video_lost - start.1, s.keyframes - start.2));
-        let d = *self.decoder.decoded.lock().unwrap() - decoded;
+        let now = self.camera();
+        let (f, l, k, d) = (now.0 - start.0, now.3 - start.3, now.2 - start.2, now.4 - start.4);
         if f < 100 || d < 100 {
             return Err(format!("{f} frames, {d} decoded in 10 s"));
         }
@@ -320,9 +322,8 @@ fn main() {
             step => steps.push(step.to_string()),
         }
     }
-    let decoder = Arc::new(video::Decoder::new().expect("decoder"));
-    let link = Arc::new(Link::open(&connect, &prefix, &robot, decoder.clone(), false).expect("link"));
-    let c = Check { link, decoder, connect, prefix, robot };
+    let link = Arc::new(Link::open(&connect, &prefix, &robot, false).expect("link"));
+    let c = Check { link, connect, prefix, robot };
     let mut failed = false;
     for step in &steps {
         let out = match step.as_str() {
