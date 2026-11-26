@@ -854,40 +854,42 @@ struct Operator {
 impl Operator {
     fn connect_form(ctx: &egui::Context, settings: &mut settings::Settings, error: &str) -> bool {
         let mut go = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.heading("Connect");
+        egui::CentralPanel::default().show(ctx, |_| {});
+        egui::Area::new(egui::Id::new("connect")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(24)).show(ui, |ui| {
+                ui.vertical_centered(|ui| ui.heading("Connect"));
                 ui.add_space(12.0);
+                egui::Grid::new("connect").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("server");
+                    ui.add(egui::TextEdit::singleline(&mut settings.server).hint_text("host name or address"));
+                    ui.end_row();
+                    ui.label("TCP port");
+                    ui.add(egui::DragValue::new(&mut settings.tcp_port));
+                    ui.end_row();
+                    ui.label("UDP port");
+                    ui.add(egui::DragValue::new(&mut settings.udp_port));
+                    ui.end_row();
+                    ui.label("vehicle prefix");
+                    ui.text_edit_singleline(&mut settings.prefix);
+                    ui.end_row();
+                    ui.label("robot id");
+                    ui.text_edit_singleline(&mut settings.robot);
+                    ui.end_row();
+                    ui.label("ack monitor");
+                    ui.checkbox(&mut settings.ack_monitor, "only for a server without fleetd");
+                    ui.end_row();
+                });
+                ui.add_space(12.0);
+                let ready = !settings.server.trim().is_empty();
+                ui.vertical_centered(|ui| {
+                    go = ui.add_enabled(ready, egui::Button::new("Connect").min_size(egui::vec2(160.0, 32.0))).clicked()
+                        || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if !error.is_empty() {
+                        ui.colored_label(BAD, error);
+                    }
+                    ui.label(format!("saved in {}", settings::Settings::path().display()));
+                });
             });
-            egui::Grid::new("connect").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                ui.label("server");
-                ui.add(egui::TextEdit::singleline(&mut settings.server).hint_text("host name or address"));
-                ui.end_row();
-                ui.label("TCP port");
-                ui.add(egui::DragValue::new(&mut settings.tcp_port));
-                ui.end_row();
-                ui.label("UDP port");
-                ui.add(egui::DragValue::new(&mut settings.udp_port));
-                ui.end_row();
-                ui.label("vehicle prefix");
-                ui.text_edit_singleline(&mut settings.prefix);
-                ui.end_row();
-                ui.label("robot id");
-                ui.text_edit_singleline(&mut settings.robot);
-                ui.end_row();
-                ui.label("ack monitor");
-                ui.checkbox(&mut settings.ack_monitor, "only for a server without fleetd");
-                ui.end_row();
-            });
-            ui.add_space(12.0);
-            let ready = !settings.server.trim().is_empty();
-            go = ui.add_enabled(ready, egui::Button::new("Connect")).clicked()
-                || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if !error.is_empty() {
-                ui.colored_label(BAD, error);
-            }
-            ui.label(format!("saved in {}", settings::Settings::path().display()));
         });
         go
     }
