@@ -129,10 +129,14 @@ fn video_fresh(st: &link::Status) -> bool {
     st.main().and_then(|c| c.last).is_some_and(|t| t.elapsed() < VIDEO_DEADMAN)
 }
 
-fn hop_ms(rtt: Option<(Duration, Instant)>) -> String {
+/// Half a hop's round trip, colored by how long it is.
+fn hop_ms(rtt: Option<(Duration, Instant)>) -> (String, egui::Color32) {
     match rtt {
-        Some((d, at)) if at.elapsed() < RTT_STALE => format!("{:.1} ms", d.as_secs_f64() * 1000.0 / 2.0),
-        _ => "-".into(),
+        Some((d, at)) if at.elapsed() < RTT_STALE => {
+            let ms = d.as_secs_f64() * 1000.0 / 2.0;
+            (format!("{ms:>7.1} ms"), level(ms, 50.0, 150.0))
+        }
+        _ => (format!("{:>7} ms", "-"), BAD),
     }
 }
 
@@ -163,19 +167,61 @@ fn estop_cause(cause: i8) -> &'static str {
     }
 }
 
+const NORMAL: egui::Color32 = egui::Color32::from_gray(235);
+const GOOD: egui::Color32 = egui::Color32::from_rgb(60, 190, 100);
+const WARN: egui::Color32 = egui::Color32::from_rgb(230, 180, 40);
+const BAD: egui::Color32 = egui::Color32::from_rgb(230, 80, 80);
+
+/// Normal up to `warn`, yellow up to `bad`, red above.
+fn level(v: f64, warn: f64, bad: f64) -> egui::Color32 {
+    if v > bad {
+        BAD
+    } else if v > warn {
+        WARN
+    } else {
+        NORMAL
+    }
+}
+
+/// Normal while the value is newer than `ok`, yellow up to three times that, red after or never.
+fn fresh(at: Option<Instant>, ok: Duration) -> egui::Color32 {
+    match at {
+        Some(t) if t.elapsed() <= ok => NORMAL,
+        Some(t) if t.elapsed() <= ok * 3 => WARN,
+        _ => BAD,
+    }
+}
+
 fn kbps(bps: u64) -> String {
-    format!("{:.0} kbit/s", bps as f64 / 1000.0)
+    format!("{:>7.0} kbit/s", bps as f64 / 1000.0)
 }
 
 fn ms(ns: u64) -> String {
-    format!("{:.0} ms", ns as f64 / 1e6)
+    format!("{:>7.1} ms", ns as f64 / 1e6)
 }
 
-/// A label and its value in a two-column grid.
-fn row(ui: &mut egui::Ui, key: &str, value: impl Into<egui::WidgetText>) {
+fn mps(v: f64) -> String {
+    format!("{v:>+7.2} m/s")
+}
+
+fn rps(v: f64) -> String {
+    format!("{v:>+7.2} rad/s")
+}
+
+/// One value in a fixed-width font, so its digits stay in place as it changes.
+fn value(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
+    ui.label(egui::RichText::new(text).monospace().color(color));
+}
+
+/// A label and one value in a two-column grid.
+fn row(ui: &mut egui::Ui, key: &str, text: impl Into<String>, color: egui::Color32) {
     ui.label(key);
-    ui.label(value);
+    value(ui, text, color);
     ui.end_row();
+}
+
+fn on_off_row(ui: &mut egui::Ui, key: &str, on: bool) {
+    row(ui, key, if on { "on" } else { "off" }, if on { GOOD } else { NORMAL });
 }
 
 fn stale(at: Instant) -> bool {
@@ -218,8 +264,7 @@ fn badge(ui: &mut egui::Ui, text: impl Into<String>, fill: egui::Color32) {
 }
 
 fn on_off(ui: &mut egui::Ui, good: bool, yes: &str, no: &str) {
-    let (text, color) = if good { (yes, egui::Color32::from_rgb(60, 190, 100)) } else { (no, egui::Color32::from_rgb(230, 80, 80)) };
-    ui.colored_label(color, egui::RichText::new(text).strong());
+    value(ui, if good { yes } else { no }, if good { GOOD } else { BAD });
 }
 
 /// The default dark theme draws labels small and grey; the values here are read while driving.
@@ -241,8 +286,8 @@ fn style(ctx: &egui::Context) {
 
 fn age(t: Option<Instant>) -> String {
     match t {
-        Some(t) => format!("{:.1} s", t.elapsed().as_secs_f64()),
-        None => "never".into(),
+        Some(t) => format!("{:>6.1} s", t.elapsed().as_secs_f64()),
+        None => format!("{:>6} s", "-"),
     }
 }
 
@@ -376,19 +421,26 @@ impl App {
             ui.label("server - operator");
             on_off(ui, self.rates.server, "connected", "lost");
             ui.end_row();
-            row(ui, "  delay (half round trip)", hop_ms(st.operator_rtt));
+            let (t, c) = hop_ms(st.operator_rtt);
+            row(ui, "  delay", t, c);
             ui.label("vehicle - server");
             let vehicle_up = st.vehicle_link.is_some_and(|(_, at)| !stale(at)) && VEHICLE_NODES.iter().any(|n| st.alive.contains(*n));
             on_off(ui, vehicle_up, "connected", "lost");
             ui.end_row();
-            row(ui, "  delay (half round trip)", hop_ms(st.vehicle_rtt));
-            if let Some((v, at)) = st.vehicle_link.filter(|(_, at)| !stale(*at)) {
-                row(ui, "  uplink sent / acked", format!("{} / {}", kbps(v.sent_bps), kbps(v.acked_bps)));
-                row(ui, "  uplink lost", kbps(v.lost_bps));
-                row(ui, "  queue / stall", format!("{} / {}", ms(v.queue_ns), ms(v.stall_ns)));
-                row(ui, "  budget teleop / monitor", format!("{} / {}", kbps(v.teleop_budget_bps), kbps(v.monitor_budget_bps)));
-                row(ui, "  reported", format!("{:.1} s ago", at.elapsed().as_secs_f64()));
-            }
+            let (t, c) = hop_ms(st.vehicle_rtt);
+            row(ui, "  delay", t, c);
+            let (v, at) = st.vehicle_link.map_or((wire::VehicleLink::default(), None), |(v, at)| (v, Some(at)));
+            // An old report is shown in red whatever its values.
+            let old = fresh(at, Duration::from_secs(1)) != NORMAL;
+            let or_old = |c: egui::Color32| if old { BAD } else { c };
+            row(ui, "  uplink sent", kbps(v.sent_bps), or_old(NORMAL));
+            row(ui, "  uplink acked", kbps(v.acked_bps), or_old(level((v.sent_bps.saturating_sub(v.acked_bps)) as f64, 0.1 * v.sent_bps as f64, 0.3 * v.sent_bps as f64)));
+            let lost = v.lost_bps as f64 / (v.acked_bps + v.lost_bps).max(1) as f64;
+            row(ui, "  uplink lost", kbps(v.lost_bps), or_old(level(lost, 0.01, 0.05)));
+            row(ui, "  queue", ms(v.queue_ns), or_old(level(v.queue_ns as f64 / 1e6, 50.0, 150.0)));
+            row(ui, "  stall", ms(v.stall_ns), or_old(level(v.stall_ns as f64 / 1e6, 100.0, 300.0)));
+            row(ui, "  teleop budget", kbps(v.teleop_budget_bps), or_old(NORMAL));
+            row(ui, "  monitor budget", kbps(v.monitor_budget_bps), or_old(NORMAL));
             for n in VEHICLE_NODES {
                 ui.label(format!("  {n}"));
                 on_off(ui, st.alive.contains(n), "alive", "gone");
@@ -397,30 +449,36 @@ impl App {
         });
     }
 
-    /// What this operator sent next to what the vehicle published after its guard and limits.
+    /// Each step of the command, from this operator to the base. A value that stopped arriving
+    /// turns yellow, then red.
     fn command_panel(&self, ui: &mut egui::Ui, st: &link::Status) {
         ui.heading("Command");
         egui::Grid::new("command").num_columns(2).show(ui, |ui| {
             let (l, a, d) = st.last_sent;
-            row(ui, "operator sent", format!("{l:+.2} m/s {a:+.2} rad/s{}", if d { ", dead-man held" } else { "" }));
-            row(ui, "  commands sent", st.sent.to_string());
-            let twist = |t: Option<((f64, f64), Instant)>| {
-                t.map_or("-".into(), |((l, a), at)| format!("{l:+.2} m/s {a:+.2} rad/s ({:.1} s ago)", at.elapsed().as_secs_f64()))
+            row(ui, "operator linear", mps(l), NORMAL);
+            row(ui, "operator angular", rps(a), NORMAL);
+            row(ui, "operator dead-man", if d { "held" } else { "released" }, if d { GOOD } else { NORMAL });
+            row(ui, "commands sent", format!("{:>7}", st.sent), NORMAL);
+            let step = |ui: &mut egui::Ui, name: &str, t: Option<((f64, f64), Instant)>, ok: Duration| {
+                let ((l, a), at) = t.map_or(((0.0, 0.0), None), |(v, at)| (v, Some(at)));
+                let c = fresh(at, ok);
+                row(ui, &format!("{name} linear"), mps(l), c);
+                row(ui, &format!("{name} angular"), rps(a), c);
             };
-            row(ui, "teleop_control passed", twist(st.applied));
-            row(ui, "mux output (final_cmd)", twist(st.final_cmd));
-            row(ui, "base reported", st.base.map_or("-".into(), |b| format!("{:+.2} m/s, steering {:+.1} deg", b.linear_mps, b.steering_rad.to_degrees())));
-            let limit = st.arm.as_ref().filter(|a| a.armed && !a.reason.is_empty()).map(|a| a.reason.clone());
-            match limit {
-                Some(r) => {
-                    ui.label("  limit");
-                    ui.colored_label(egui::Color32::from_rgb(230, 180, 40), r);
-                    ui.end_row();
-                }
-                None => row(ui, "  limit", "none"),
+            step(ui, "teleop_control", st.applied, Duration::from_millis(300));
+            step(ui, "mux output", st.final_cmd, Duration::from_millis(600));
+            let base_at = st.streams.get("hunter_status").and_then(|s| s.last);
+            let base_color = if st.base.is_some() { fresh(base_at, Duration::from_millis(1500)) } else { BAD };
+            row(ui, "base speed", mps(st.base.map_or(0.0, |b| b.linear_mps)), base_color);
+            row(ui, "base steering", format!("{:>+7.1} deg", st.base.map_or(0.0, |b| b.steering_rad.to_degrees())), base_color);
+            match st.arm.as_ref().filter(|a| a.armed && !a.reason.is_empty()) {
+                Some(a) => row(ui, "speed limit", a.reason.clone(), WARN),
+                None => row(ui, "speed limit", "none", NORMAL),
             }
-            row(ui, "session", st.session.as_ref().map_or("-".into(), |(_, e)| format!("epoch {e}")));
-            row(ui, "last server command", st.last_result.clone().unwrap_or("-".into()));
+            row(ui, "session epoch", st.session.as_ref().map_or("-".into(), |(_, e)| e.to_string()), NORMAL);
+            let result = st.last_result.clone().unwrap_or("-".into());
+            let ok = result == "-" || result.ends_with(": done");
+            row(ui, "last server command", result, if ok { NORMAL } else { WARN });
         });
     }
 
@@ -428,56 +486,45 @@ impl App {
     fn ego_panel(&self, ui: &mut egui::Ui, st: &link::Status) {
         ui.heading("Vehicle");
         egui::Grid::new("ego").num_columns(2).show(ui, |ui| {
-            row(ui, "speed (odometry)", st.speed_mps.map_or("-".into(), |v| format!("{v:+.2} m/s")));
+            let odom = |name: &str| st.streams.get(name).and_then(|s| s.last);
+            row(ui, "speed (odometry)", mps(st.speed_mps.unwrap_or(0.0)), if st.speed_mps.is_some() { fresh(odom("odom"), Duration::from_millis(1500)) } else { BAD });
             match st.base {
                 Some(b) => {
-                    row(ui, "base speed / steering", format!("{:+.2} m/s / {:+.1} deg", b.linear_mps, b.steering_rad.to_degrees()));
-                    row(ui, "base state / control", format!("{} / {}", b.vehicle_state, b.control_mode));
-                    ui.label("base error code");
-                    if b.error_code == 0 {
-                        ui.label("0");
-                    } else {
-                        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("0x{:04x}", b.error_code));
-                    }
-                    ui.end_row();
-                    row(ui, "battery", format!("{:.1} V", b.battery_v));
+                    row(ui, "base state", format!("{:>7}", b.vehicle_state), NORMAL);
+                    row(ui, "base control mode", format!("{:>7}", b.control_mode), NORMAL);
+                    row(ui, "base error code", format!("{:>7}", format!("0x{:04x}", b.error_code)), if b.error_code == 0 { NORMAL } else { BAD });
+                    row(ui, "battery", format!("{:>7.1} V", b.battery_v), NORMAL);
                 }
-                None => row(ui, "base", "no hunter_status"),
+                None => row(ui, "base", "no report", BAD),
             }
-            row(ui, "position", st.gps.map_or("-".into(), |(la, lo)| format!("{la:.6}, {lo:.6}")));
+            row(ui, "latitude", st.gps.map_or("-".into(), |g| format!("{:>12.6}", g.0)), NORMAL);
+            row(ui, "longitude", st.gps.map_or("-".into(), |g| format!("{:>12.6}", g.1)), NORMAL);
             match st.mux {
                 Some(m) => {
-                    row(ui, "mux mode / driving", format!("{} / {}", mode_name(m.mode), source_name(m.source)));
-                    ui.label("  remote allowed");
+                    row(ui, "mux mode", mode_name(m.mode), NORMAL);
+                    row(ui, "mux driving", source_name(m.source), if m.source < 0 { WARN } else { NORMAL });
+                    ui.label("remote allowed");
                     on_off(ui, m.remote_allowed, "yes", "no");
                     ui.end_row();
-                    row(
-                        ui,
-                        "  inputs",
-                        format!(
-                            "navigation {}, teleop {}, output {}",
-                            if m.nav_active { "on" } else { "off" },
-                            if m.teleop_active { "on" } else { "off" },
-                            if m.final_active { "on" } else { "off" }
-                        ),
-                    );
+                    on_off_row(ui, "navigation input", m.nav_active);
+                    on_off_row(ui, "teleop input", m.teleop_active);
+                    on_off_row(ui, "output to base", m.final_active);
                 }
-                None => row(ui, "mux", "no mux_status"),
+                None => row(ui, "mux", "no report", BAD),
             }
         });
         ui.add_space(6.0);
         ui.heading("E-stop");
-        egui::Grid::new("estop").num_columns(2).show(ui, |ui| {
-            match st.estop {
-                Some(e) => {
-                    ui.label("state");
-                    on_off(ui, !e.latched, "clear", "LATCHED");
-                    ui.end_row();
-                    row(ui, "latched by", estop_cause(e.cause));
-                    row(ui, "active causes", format!("mux flag {}, bridge flag {}", e.mux_flag, e.bridge_flag));
-                }
-                None => row(ui, "state", "no estop_status"),
+        egui::Grid::new("estop").num_columns(2).show(ui, |ui| match st.estop {
+            Some(e) => {
+                ui.label("state");
+                on_off(ui, !e.latched, "clear", "LATCHED");
+                ui.end_row();
+                row(ui, "latched by", estop_cause(e.cause), if e.latched { BAD } else { NORMAL });
+                row(ui, "mux flag", format!("{:>7}", e.mux_flag), if e.mux_flag != 0 { BAD } else { NORMAL });
+                row(ui, "bridge flag", format!("{:>7}", e.bridge_flag), if e.bridge_flag != 0 { BAD } else { NORMAL });
             }
+            None => row(ui, "state", "no report", BAD),
         });
     }
 }
@@ -596,8 +643,8 @@ impl eframe::App for App {
                 egui::Grid::new("streams").num_columns(3).striped(true).show(ui, |ui| {
                     for (name, s) in &st.streams {
                         ui.label(name);
-                        ui.label(format!("{:.1} Hz", self.rates.stream_hz.get(name).copied().unwrap_or(0.0)));
-                        ui.label(age(s.last));
+                        value(ui, format!("{:>6.1} Hz", self.rates.stream_hz.get(name).copied().unwrap_or(0.0)), NORMAL);
+                        value(ui, age(s.last), fresh(s.last, Duration::from_secs(2)));
                         ui.end_row();
                     }
                 });
@@ -612,7 +659,11 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let d = self.drive;
                 let source = if d.gamepad { "gamepad (hold RB)" } else { "keyboard (hold Space, W/S A/D)" };
-                ui.label(format!("{source}   linear {:+.2} m/s   angular {:+.2} rad/s", d.linear_mps, d.angular_rps));
+                ui.label(source);
+                ui.label("linear");
+                value(ui, mps(d.linear_mps), NORMAL);
+                ui.label("angular");
+                value(ui, rps(d.angular_rps), NORMAL);
                 let blind = d.deadman && !video_fresh(&self.link.status.lock().unwrap());
                 ui.colored_label(
                     if blind {
@@ -630,12 +681,6 @@ impl eframe::App for App {
                         "deadman released"
                     },
                 );
-                {
-                    let st = self.link.status.lock().unwrap();
-                    let (l, a, d) = st.last_sent;
-                    ui.separator();
-                    ui.label(format!("sent {} commands, last {l:+.2} m/s {a:+.2} rad/s{}", st.sent, if d { " dead-man" } else { "" }));
-                }
                 if let Some(name) = self.input.gamepad_name() {
                     ui.separator();
                     ui.label(name);
@@ -651,29 +696,38 @@ impl eframe::App for App {
             let (vehicle_hop, operator_hop) = (hop_ms(st.vehicle_rtt), hop_ms(st.operator_rtt));
             drop(st);
             let rate = self.rates.cameras.get(&main);
-            egui::Grid::new("video_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            egui::Grid::new("video_stats").num_columns(7).spacing([14.0, 2.0]).show(ui, |ui| {
+                for h in ["camera", "received", "decoded", "rate", "lost", "keyframes", "last frame"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
                 for (name, lost, keys, last) in &cameras {
                     let r = self.rates.cameras.get(name);
-                    ui.strong(if *name == main { format!("{name} (main)") } else { name.clone() });
-                    ui.monospace(format!(
-                        "{:.1} fps in, {:.1} fps decoded, {:.0} kbit/s, lost {lost}, keyframes {keys}, last {}",
-                        r.map_or(0.0, |r| r.fps),
-                        r.map_or(0.0, |r| r.decoded_fps),
-                        r.map_or(0.0, |r| r.kbps),
-                        age(*last)
-                    ));
+                    let (fps, dec) = (r.map_or(0.0, |r| r.fps), r.map_or(0.0, |r| r.decoded_fps));
+                    let shown = if *name == main { format!("{name} *") } else { name.clone() };
+                    ui.strong(shown).on_hover_text("* the main view");
+                    value(ui, format!("{fps:>5.1} fps"), level(15.0 - fps, 1.5, 5.0));
+                    value(ui, format!("{dec:>5.1} fps"), level(fps - dec, 1.0, 3.0));
+                    value(ui, format!("{:>6.0} kbit/s", r.map_or(0.0, |r| r.kbps)), NORMAL);
+                    value(ui, format!("{lost:>6}"), if *lost > 0 { WARN } else { NORMAL });
+                    value(ui, format!("{keys:>6}"), NORMAL);
+                    value(ui, age(*last), fresh(*last, Duration::from_millis(200)));
                     ui.end_row();
                 }
-                ui.strong("delay");
-                ui.monospace(format!(
-                    "queue +{:.1} ms (over 10 s min), one-way {:.1} ms (one host only), decode {:.1} ms",
-                    rate.map_or(0.0, |r| r.queue_ms),
-                    rate.map_or(0.0, |r| r.one_way_ms),
-                    rate.map_or(0.0, |r| r.decode_ms)
-                ));
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("delays").num_columns(5).spacing([14.0, 2.0]).show(ui, |ui| {
+                for h in ["queue (over 10 s min)", "one-way (one host only)", "decode", "vehicle - server", "server - operator"] {
+                    ui.strong(h);
+                }
                 ui.end_row();
-                ui.strong("hops");
-                ui.monospace(format!("vehicle-server {vehicle_hop}, server-operator {operator_hop} (half round trip)"));
+                let q = rate.map_or(0.0, |r| r.queue_ms);
+                value(ui, format!("{q:>7.1} ms"), level(q, 50.0, 150.0));
+                value(ui, format!("{:>7.1} ms", rate.map_or(0.0, |r| r.one_way_ms)), NORMAL);
+                let dms = rate.map_or(0.0, |r| r.decode_ms);
+                value(ui, format!("{dms:>7.1} ms"), level(dms, 30.0, 80.0));
+                value(ui, vehicle_hop.0, vehicle_hop.1);
+                value(ui, operator_hop.0, operator_hop.1);
                 ui.end_row();
             });
             // The other cameras in a strip under the main view; clicking one makes it the main view.
