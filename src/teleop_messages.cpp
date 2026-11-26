@@ -191,16 +191,46 @@ std::optional<ArmState> decode_state(const std::vector<std::uint8_t> & b)
   return checked(r, std::move(m));
 }
 
-std::vector<std::uint8_t> encode_hop(std::chrono::nanoseconds rtt)
+std::vector<std::uint8_t> encode_hop(const VehicleLink & m)
 {
-  return Writer().u64(static_cast<std::uint64_t>(rtt.count())).done();
+  return Writer()
+    .u64(static_cast<std::uint64_t>(m.rtt.count()))
+    .u64(m.sent_bps)
+    .u64(m.acked_bps)
+    .u64(m.lost_bps)
+    .u64(static_cast<std::uint64_t>(m.queue_delay.count()))
+    .u64(static_cast<std::uint64_t>(m.stall.count()))
+    .u64(m.teleop_budget_bps)
+    .u64(m.monitor_budget_bps)
+    .done();
 }
 
-std::optional<std::chrono::nanoseconds> decode_hop(const std::vector<std::uint8_t> & b)
+std::optional<VehicleLink> decode_hop(const std::vector<std::uint8_t> & b)
 {
   Reader r(b);
-  const std::chrono::nanoseconds rtt(static_cast<std::int64_t>(r.u64()));
-  return checked(r, rtt);
+  const auto ns = [&r] { return std::chrono::nanoseconds(static_cast<std::int64_t>(r.u64())); };
+  VehicleLink m;
+  m.rtt = ns();
+  m.sent_bps = r.u64();
+  m.acked_bps = r.u64();
+  m.lost_bps = r.u64();
+  m.queue_delay = ns();
+  m.stall = ns();
+  m.teleop_budget_bps = r.u64();
+  m.monitor_budget_bps = r.u64();
+  return checked(r, m);
+}
+
+std::vector<std::uint8_t> encode(const Applied & m)
+{
+  return Writer().f64(m.linear_mps).f64(m.angular_rps).done();
+}
+
+std::optional<Applied> decode_applied(const std::vector<std::uint8_t> & b)
+{
+  Reader r(b);
+  Applied m{r.f64(), r.f64()};
+  return checked(r, m);
 }
 
 }  // namespace tierlink::teleop
